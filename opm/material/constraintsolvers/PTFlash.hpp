@@ -315,8 +315,10 @@ protected:
 
             // A warm start must be reassessed from Wilson estimates because its
             // stored K may be a trivial fixed point. For a cold start, a
-            // coincident split contradicts the preceding instability result.
-            const bool phases_coincide = split_succeeded && !is_single_phase
+            // coincident split contradicts the preceding instability result,
+            // also where its L lies outside [0, 1]: coincident phases solve
+            // the equations for any L, and are not a negative-flash result.
+            const bool phases_coincide = split_succeeded && (!is_single_phase || is_cold_start)
                 && phasesCoincide_(fluid_state);
             if (phases_coincide && is_cold_start) {
                 OPM_THROW_NOLOG(NumericalProblem,

@@ -421,6 +421,24 @@ BOOST_AUTO_TEST_CASE(DivergedNewtonIterateIsNotFatal)
     }
 }
 
+// 90 % C1 at 373 bar and 368.6 K, close to the critical point, is unstable
+// (tangent-plane distance -7e-5) and splits with L = 0.204. Newton drifted to
+// coincident phases with L far above one, which the negative-flash test took
+// for a single liquid. Coincident phases contradict the stability result: the
+// flash must find the split or report a NumericalProblem.
+BOOST_AUTO_TEST_CASE(CoincidentNegativeFlashIsNotSinglePhase)
+{
+    auto fs = makeState(37322033.898305088, 368.64406779661016, 0.9);
+
+    try {
+        BOOST_CHECK(!PtFlash::solve(fs, PTFlashMethod::SsiNewton, 1.e-8, EOSType::PR));
+        BOOST_CHECK_CLOSE(Opm::getValue(fs.L()), 0.2037, 0.5);
+    }
+    catch (const Opm::NumericalProblem& error) {
+        BOOST_TEST_MESSAGE("reported as a NumericalProblem: " << error.what());
+    }
+}
+
 // A singular FieldMatrix solve must trigger the hybrid SSI fallback rather
 // than escape as an uncaught Dune::FMatrixError.
 BOOST_AUTO_TEST_CASE(SingularJacobianFallsBackToSsi)
