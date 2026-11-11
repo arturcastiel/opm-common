@@ -112,6 +112,15 @@ class PTFlash
     // extrapolations, and the largest change of a ln K that one extrapolation
     // may make, see checkStability_().
     static constexpr int stabilityAccelerationInterval = 5;
+    // EXPERIMENT: single-precision stability iterations before the double ones.
+#ifndef OPM_FLASH_MIXED_PRECISION
+#define OPM_FLASH_MIXED_PRECISION 1
+#endif
+    static constexpr bool mixedPrecisionStability = OPM_FLASH_MIXED_PRECISION != 0;
+#ifndef OPM_FLASH_MIXED_TOLERANCE
+#define OPM_FLASH_MIXED_TOLERANCE 1e-6
+#endif
+    static constexpr Scalar mixedPrecisionTolerance = OPM_FLASH_MIXED_TOLERANCE;
     static constexpr Scalar maxStabilityExtrapolation = 1.0;
     // Substitution steps a cold start takes on the split before the
     // stability test, see flashFirst_(): without a phase below the tangent
@@ -927,6 +936,57 @@ protected:
         const FeedRoot feed_root = feedStableRoot_(fluid_state, z, param_cache, reference_coefficients);
         const int reference_phase_idx = feed_root.phase_idx;
 
+        // EXPERIMENT (mixed precision): both trials first iterate in single
+        // precision to a loose tolerance; the double-precision trials below
+        // finish from their ratios with the usual tests.
+        if constexpr (std::is_same_v<typename FlashFluidState::ValueType, double>
+                      && mixedPrecisionStability) {
+            using FloatState = CompositionalFluidState<float, FluidSystem>;
+            using FloatVector = Dune::FieldVector<float, numComponents>;
+            using FloatCache = typename FluidSystem::template ParameterCache<float>;
+            FloatState float_state;
+            for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
+                float_state.setPressure(phaseIdx, static_cast<float>(fluid_state.pressure(phaseIdx)));
+            }
+            float_state.setTemperature(static_cast<float>(fluid_state.temperature(0)));
+            FloatVector float_z;
+            std::array<float, numComponents> float_reference;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                float_z[compIdx] = static_cast<float>(Opm::getValue(z[compIdx]));
+                float_reference[compIdx] = static_cast<float>(Opm::getValue(reference_coefficients[compIdx]));
+                float_state.setMoleFraction(compIdx, float_z[compIdx]);
+            }
+            FloatCache float_cache(eos_type);
+            for (const bool is_vapour_trial : {true, false}) {
+                ComponentVector& trial_k = is_vapour_trial ? vapour_trial_k : liquid_trial_k;
+                FloatVector float_k;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    float_k[compIdx] = static_cast<float>(Opm::getValue(trial_k[compIdx]));
+                }
+                FloatVector float_composition;
+                float float_sum = 0.f;
+                bool float_trivial = false;
+                try {
+                    checkStability_(float_state, float_trivial, float_k, float_composition,
+                                    float_sum, float_z, is_vapour_trial, reference_phase_idx,
+                                    float_reference, float_cache, verbosity,
+                                    mixedPrecisionTolerance);
+                }
+                catch (const NumericalProblem&) {
+                    continue; // the double trial starts from the incoming ratios
+                }
+                bool finite = true;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    finite = finite && std::isfinite(float_k[compIdx]) && float_k[compIdx] > 0.f;
+                }
+                if (finite) {
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        trial_k[compIdx] = float_k[compIdx];
+                    }
+                }
+            }
+        }
+
         // Grow a vapour-like trial phase.
         if (verbosity == 3 || verbosity == 4) {
             OpmLog::debug("Stability test for vapor phase:");
@@ -1143,7 +1203,8 @@ protected:
                                 const std::array<typename FlashFluidState::ValueType, numComponents>&
                                     reference_coefficients,
                                 ParamCache& trial_param_cache,
-                                int verbosity)
+                                int verbosity,
+                                const Scalar substitution_tolerance = substitutionTolerance)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
@@ -1274,7 +1335,7 @@ protected:
 
             // Check convergence
             isTrivial = isTrivialSolution_(K);
-            if (isTrivial || substitution_residual < substitutionTolerance) {
+            if (isTrivial || substitution_residual < substitution_tolerance) {
                 return;
             }
 
