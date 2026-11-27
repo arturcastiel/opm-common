@@ -92,6 +92,13 @@ class PTFlash
     // trivial solution with all equilibrium ratios at one.
     static constexpr Scalar substitutionTolerance = 1e-10;
     static constexpr Scalar trivialSolutionTolerance = 1e-5;
+    // Newton on the two-phase split that has not halved its residual for
+    // newtonMaxStepsWithoutProgress steps is not converging to the root it
+    // started near: it wanders, or stalls on a local minimum of the residual
+    // norm where the Jacobian is nearly singular, and would only stop at the
+    // iteration limit. Converging Newton halves the residual every step.
+    static constexpr unsigned newtonMaxStepsWithoutProgress = 10;
+    static constexpr Scalar newtonProgressFactor = 0.5;
 
 public:
     /*!
@@ -1116,18 +1123,37 @@ protected:
         bool converged = false;
         unsigned iteration = 0;
         constexpr unsigned max_iterations = 1000;
+        unsigned steps_without_progress = 0;
+        Scalar progress_residual = std::numeric_limits<Scalar>::quiet_NaN();
         while (iteration < max_iterations) {
             OPM_FLASH_COUNT(newtonIterations);
             assembleNewton_<CompositionalFluidState<NewtonEval, FluidSystem>,
                             ComponentVector,
                             num_unknowns,
                             num_equations>(newton_state, z, jacobian, residual);
+            const Scalar residual_norm = residual.two_norm();
             if (verbosity >= 1) {
-                OpmLog::debug(fmt::format(" newton residual is {}", residual.two_norm()));
+                OpmLog::debug(fmt::format(" newton residual is {}", residual_norm));
             }
-            converged = residual.two_norm() < tolerance;
+            converged = residual_norm < tolerance;
             if (converged) {
                 break;
+            }
+            // Stop a Newton that does not converge, so that the hybrid method
+            // falls back to substitution from the same ratios at once.
+            if (iteration == 0) {
+                progress_residual = residual_norm;
+            }
+            if (residual_norm < newtonProgressFactor * progress_residual) {
+                progress_residual = residual_norm;
+                steps_without_progress = 0;
+            } else if (++steps_without_progress >= newtonMaxStepsWithoutProgress
+                       || !std::isfinite(residual_norm)) {
+                OPM_THROW_NOLOG(NumericalProblem,
+                                fmt::format(" Newton composition update did not halve its "
+                                            "residual in {} iterations (residual {})",
+                                            newtonMaxStepsWithoutProgress,
+                                            residual_norm));
             }
 
             jacobian.solve(newton_step, residual);
