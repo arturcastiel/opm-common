@@ -48,6 +48,8 @@ enum class PTFlashTableMode {
  * | variable | values | default | what it does |
  * |---|---|---|---|
  * | OPM_FLASH_BYPASS | 0, 1 | 0 | stability bypass near a decisively stable state, see PTFlash |
+ * | OPM_FLASH_BYPASS_TOL | t | 100 | bypass windows b / t in z and relative p |
+ * | OPM_FLASH_BYPASS_TWIN | w [K] | 0.3 | bypass window w b in T |
  * | OPM_FLASH_OBL | off, exact, skip, approx | off | the table of PTFlashTable, see PTFlashTableMode |
  * | OPM_FLASH_OBL_N | intervals per axis | 32 | the table's resolution |
  * | OPM_FLASH_OBL_NEGATIVE | 0, 1 | 1 | boundary cells from negative-flash vertices |
@@ -65,6 +67,13 @@ struct PTFlashApproximations
     //! decisive stays single-phase without a test (the critical distance of
     //! MultiComponentFlash.jl).
     bool stabilityBypass = false;
+    //! The bypass windows: b / bypassTolerance in z and relative p, and
+    //! bypassTemperatureWindow b in K, with b the critical distance of the
+    //! reference. MultiComponentFlash.jl uses 10 and 10; 100 and 0.3 were
+    //! the widest that changed no phase state on the benchmark maps of an
+    //! earlier study (10 and 10 changed 44 states).
+    double bypassTolerance = 100.0;
+    double bypassTemperatureWindow = 0.3;
     //! The on-demand flash table, see PTFlashTable.
     PTFlashTableMode table = PTFlashTableMode::Off;
     int intervals = 32; //!< intervals per axis over the nominal ranges below
@@ -117,6 +126,12 @@ struct PTFlashApproximations
             return value ? std::string(value) : std::string();
         };
         settings.stabilityBypass = read("OPM_FLASH_BYPASS") == "1";
+        if (const std::string t = read("OPM_FLASH_BYPASS_TOL"); !t.empty()) {
+            settings.bypassTolerance = std::atof(t.c_str());
+        }
+        if (const std::string w = read("OPM_FLASH_BYPASS_TWIN"); !w.empty()) {
+            settings.bypassTemperatureWindow = std::atof(w.c_str());
+        }
         const std::string table = read("OPM_FLASH_OBL");
         if (table == "exact") {
             settings.table = PTFlashTableMode::Exact;
