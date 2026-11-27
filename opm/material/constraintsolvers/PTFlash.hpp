@@ -2545,11 +2545,10 @@ protected:
      * \brief The Gibbs energy of a two-phase split, per mole of feed and
      *        divided by RT, up to a constant,
      *
-     * \f[ L \sum_i x_i \ln(x_i \varphi_i^{L})
-     *     + (1 - L) \sum_i y_i \ln(y_i \varphi_i^{V}), \f]
+     * \f[ L \sum_i x_i \ln f_i^{L} + (1 - L) \sum_i y_i \ln f_i^{V}, \f]
      *
-     * from the compositions and fugacity coefficients in the fluid state.
-     * Absent components do not contribute.
+     * from the fugacities in the fluid state, each phase at its own
+     * pressure. Absent components do not contribute.
      */
     template <class FlashFluidState, class ComponentVector>
     static typename ComponentVector::field_type
@@ -2564,8 +2563,8 @@ protected:
             }
             const auto x = fluid_state.moleFraction(oilPhaseIdx, compIdx);
             const auto y = fluid_state.moleFraction(gasPhaseIdx, compIdx);
-            gibbs += L * x * log(x * fluid_state.fugacityCoefficient(oilPhaseIdx, compIdx))
-                + (1. - L) * y * log(y * fluid_state.fugacityCoefficient(gasPhaseIdx, compIdx));
+            gibbs += L * x * log(fluid_state.fugacity(oilPhaseIdx, compIdx))
+                + (1. - L) * y * log(fluid_state.fugacity(gasPhaseIdx, compIdx));
         }
         return gibbs;
     }
