@@ -451,3 +451,72 @@ BOOST_AUTO_TEST_CASE(DerivativesAgainstSolve)
     }
     BOOST_CHECK_GT(two_phase, 3);
 }
+
+BOOST_AUTO_TEST_CASE(StagesGiveTheFlash)
+{
+    // The cold flash run in the stages a batch of states uses (flash first,
+    // the feed's stable root, the two trials, the verdict, the rest of the
+    // flash) gives flash()'s answer bit for bit.
+    namespace D = K::detail;
+    const auto params = K::makeParameters<double, Spe5>(eosRegion);
+    K::Vec<double, 6> z;
+    for (int c = 0; c < 6; ++c) {
+        z[c] = spe5Z[c];
+    }
+    int staged = 0;
+    for (int ip = 0; ip < 30; ++ip) {
+        for (int it = 0; it < 30; ++it) {
+            const double p = 1e5 + (4e7 - 1e5) * ip / 29;
+            const double T = 280.0 + 420.0 * it / 29;
+            K::Vec<double, 6> k0;
+            for (int c = 0; c < 6; ++c) {
+                k0[c] = K::wilsonK(params, p, T, c);
+            }
+            const auto full = K::flash(params, p, T, z, k0, -1.0, K::Settings<double>{});
+
+            K::Answer<double, 6> a;
+            a.K = k0;
+            a.L = -1.0;
+            D::Context<double, 6> ctx{params, {}, k0, K::Method::SsiNewton, 1e-8, true, a.counters};
+            BOOST_REQUIRE(D::makePure(params, p, T, ctx.pure) == K::Status::ok);
+            D::Phases<double, 6> s;
+            for (int phase = 0; phase < 2; ++phase) {
+                s.x[phase] = K::filled<double, 6>(0.);
+                s.phi[phase] = K::filled<double, 6>(0.);
+            }
+            bool accepted = false;
+            a.status = D::flashFirst(ctx, a.K, a.L, s, z, accepted);
+            if (a.status == K::Status::ok && !accepted) {
+                ++staged;
+                ++a.counters.stabilityTests;
+                D::FeedRoot<double> root;
+                K::Vec<double, 6> reference;
+                BOOST_REQUIRE(D::feedStableRoot(ctx.pure, z, root, reference) == K::Status::ok);
+                bool trivial[2] = {false, false};
+                K::Vec<double, 6> trialK[2] = {a.K, a.K};
+                K::Vec<double, 6> composition[2];
+                double sum[2] = {0, 0};
+                for (int vapour = 1; vapour >= 0; --vapour) {
+                    BOOST_REQUIRE(D::checkStability(ctx.pure, a.counters, trivial[vapour], trialK[vapour],
+                                                    composition[vapour], sum[vapour], z, vapour == 1, reference)
+                                  == K::Status::ok);
+                }
+                D::stabilityVerdict(trivial[1], sum[1], composition[1], trivial[0], sum[0], composition[0],
+                                    a.singlePhase, a.K, s, z);
+                a.status = D::flashScalarAfterStability(ctx, z, a.K, a.L, s, a.singlePhase, true, false);
+            }
+            BOOST_TEST_CONTEXT("p = " << p << " Pa, T = " << T << " K")
+            {
+                BOOST_CHECK(a.status == full.status);
+                BOOST_CHECK_EQUAL(a.singlePhase, full.singlePhase);
+                BOOST_CHECK_EQUAL(a.L, full.L);
+                for (int c = 0; c < 6; ++c) {
+                    BOOST_CHECK_EQUAL(s.x[D::liquid][c], full.x[c]);
+                    BOOST_CHECK_EQUAL(s.x[D::vapour][c], full.y[c]);
+                }
+                BOOST_CHECK_EQUAL(a.counters.stabilityIterations, full.counters.stabilityIterations);
+            }
+        }
+    }
+    BOOST_CHECK_GT(staged, 300);
+}

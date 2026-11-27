@@ -1058,35 +1058,25 @@ OPM_PTFK Status checkStability(const Pure<Scalar, N>& pure,
 }
 
 /*!
- * \brief PTFlash::phaseStabilityTest_(): both trials against the feed on
- *        its stable root; for an unstable feed, K from the trials.
+ * \brief The verdict of phaseStabilityTest() from its two trials, for a
+ *        caller that runs the trials itself (a batch of states): stable
+ *        unless a trial ends above the tolerance away from the trivial
+ *        solution; for an unstable feed, K from the trial compositions.
  */
 template <class Scalar, int N>
-OPM_PTFK Status phaseStabilityTest(const Pure<Scalar, N>& pure,
-                                   Counters& counters,
-                                   bool& isStable,
-                                   V<Scalar, N>& K,
-                                   Phases<Scalar, N>& s,
-                                   const V<Scalar, N>& z,
-                                   FeedRoot<Scalar>& feed_root)
+OPM_PTFK void stabilityVerdict(bool vapour_trivial,
+                               Scalar vapour_sum,
+                               const V<Scalar, N>& vapour_composition,
+                               bool liquid_trivial,
+                               Scalar liquid_sum,
+                               const V<Scalar, N>& liquid_composition,
+                               bool& isStable,
+                               V<Scalar, N>& K,
+                               Phases<Scalar, N>& s,
+                               const V<Scalar, N>& z)
 {
     using C = Constants<Scalar>;
-    ++counters.stabilityTests;
-    bool liquid_trivial = false;
-    bool vapour_trivial = false;
-    V<Scalar, N> liquid_composition;
-    V<Scalar, N> vapour_composition;
-    Scalar liquid_sum = 0;
-    Scalar vapour_sum = 0;
-    V<Scalar, N> vapour_k = K;
-    V<Scalar, N> liquid_k = K;
-    V<Scalar, N> reference;
-    OPM_PTFK_TRY(feedStableRoot(pure, z, feed_root, reference));
-    OPM_PTFK_TRY(checkStability(pure, counters, vapour_trivial, vapour_k, vapour_composition, vapour_sum, z,
-                                /*is_vapour_trial=*/true, reference));
     const bool vapour_no_instability = (vapour_sum < (1.0 + C::stabilityTolerance)) || vapour_trivial;
-    OPM_PTFK_TRY(checkStability(pure, counters, liquid_trivial, liquid_k, liquid_composition, liquid_sum, z,
-                                /*is_vapour_trial=*/false, reference));
     const bool liquid_no_instability = (liquid_sum < (1.0 + C::stabilityTolerance)) || liquid_trivial;
 
     isStable = liquid_no_instability && vapour_no_instability;
@@ -1115,6 +1105,38 @@ OPM_PTFK Status phaseStabilityTest(const Pure<Scalar, N>& pure,
             }
         }
     }
+}
+
+/*!
+ * \brief PTFlash::phaseStabilityTest_(): both trials against the feed on
+ *        its stable root; for an unstable feed, K from the trials.
+ */
+template <class Scalar, int N>
+OPM_PTFK Status phaseStabilityTest(const Pure<Scalar, N>& pure,
+                                   Counters& counters,
+                                   bool& isStable,
+                                   V<Scalar, N>& K,
+                                   Phases<Scalar, N>& s,
+                                   const V<Scalar, N>& z,
+                                   FeedRoot<Scalar>& feed_root)
+{
+    ++counters.stabilityTests;
+    bool liquid_trivial = false;
+    bool vapour_trivial = false;
+    V<Scalar, N> liquid_composition;
+    V<Scalar, N> vapour_composition;
+    Scalar liquid_sum = 0;
+    Scalar vapour_sum = 0;
+    V<Scalar, N> vapour_k = K;
+    V<Scalar, N> liquid_k = K;
+    V<Scalar, N> reference;
+    OPM_PTFK_TRY(feedStableRoot(pure, z, feed_root, reference));
+    OPM_PTFK_TRY(checkStability(pure, counters, vapour_trivial, vapour_k, vapour_composition, vapour_sum, z,
+                                /*is_vapour_trial=*/true, reference));
+    OPM_PTFK_TRY(checkStability(pure, counters, liquid_trivial, liquid_k, liquid_composition, liquid_sum, z,
+                                /*is_vapour_trial=*/false, reference));
+    stabilityVerdict(vapour_trivial, vapour_sum, vapour_composition, liquid_trivial, liquid_sum, liquid_composition,
+                     isStable, K, s, z);
     return Status::ok;
 }
 
@@ -2016,28 +2038,27 @@ OPM_PTFK Scalar liLabel(const Parameters<Scalar, N>& params, Scalar T, const V<S
 }
 
 /*!
- * \brief PTFlash::flashScalar_() without a memory.
+ * \brief The rest of flashScalar() after flash first and the cold start's
+ *        stability test, for a caller that runs those itself (a batch of
+ *        states): the split, its retry from a new stability test, the
+ *        single-phase label.
+ *
+ * \param is_single_phase in: the verdict of the cold start's stability
+ *        test (false for a warm start or a split from flash first); out:
+ *        the phase state.
  */
 template <class Scalar, int N>
-OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
-                            const V<Scalar, N>& z,
-                            V<Scalar, N>& K,
-                            Scalar& L,
-                            Phases<Scalar, N>& s,
-                            bool& is_single_phase)
+OPM_PTFK Status flashScalarAfterStability(Context<Scalar, N>& ctx,
+                                          const V<Scalar, N>& z,
+                                          V<Scalar, N>& K,
+                                          Scalar& L,
+                                          Phases<Scalar, N>& s,
+                                          bool& is_single_phase,
+                                          const bool is_cold_start,
+                                          const bool split_from_flash_first)
 {
     FeedRoot<Scalar> stable_feed_root{liquid, false, Scalar(0)};
-    is_single_phase = false;
     bool is_negative_flash = false;
-
-    const bool is_cold_start = L <= 0 || L >= 1;
-    bool split_from_flash_first = false;
-    if (is_cold_start) {
-        OPM_PTFK_TRY(flashFirst(ctx, K, L, s, z, split_from_flash_first));
-    }
-    if (is_cold_start && !split_from_flash_first) {
-        OPM_PTFK_TRY(phaseStabilityTest(ctx.pure, ctx.counters, is_single_phase, K, s, z, stable_feed_root));
-    }
     if (!is_single_phase && !split_from_flash_first) {
         bool is_warm_split = !is_cold_start;
         const auto try_solve_split = [&]() -> Status {
@@ -2101,6 +2122,30 @@ OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
         }
     }
     return Status::ok;
+}
+
+/*!
+ * \brief PTFlash::flashScalar_() without a memory.
+ */
+template <class Scalar, int N>
+OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
+                            const V<Scalar, N>& z,
+                            V<Scalar, N>& K,
+                            Scalar& L,
+                            Phases<Scalar, N>& s,
+                            bool& is_single_phase)
+{
+    is_single_phase = false;
+    const bool is_cold_start = L <= 0 || L >= 1;
+    bool split_from_flash_first = false;
+    if (is_cold_start) {
+        OPM_PTFK_TRY(flashFirst(ctx, K, L, s, z, split_from_flash_first));
+    }
+    if (is_cold_start && !split_from_flash_first) {
+        FeedRoot<Scalar> stable_feed_root{liquid, false, Scalar(0)};
+        OPM_PTFK_TRY(phaseStabilityTest(ctx.pure, ctx.counters, is_single_phase, K, s, z, stable_feed_root));
+    }
+    return flashScalarAfterStability(ctx, z, K, L, s, is_single_phase, is_cold_start, split_from_flash_first);
 }
 
 /*!
