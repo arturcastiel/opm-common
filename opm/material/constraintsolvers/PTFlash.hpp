@@ -65,6 +65,7 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <vector>
 
 #include <fmt/format.h>
@@ -139,6 +140,19 @@ public:
 
         scalar_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
 
+        // In-situ adaptive tabulation (optional, approximate): a state inside
+        // the trust region of a record is answered from its prediction.
+        std::optional<IsatQuery> isat_query;
+        if constexpr (!isThermal) {
+            if (PTFlashApproximations::get().isatTolerance > 0.
+                && scalar_state.pressure(oilPhaseIdx) == scalar_state.pressure(gasPhaseIdx)) {
+                isat_query = isatQuery_(scalar_state);
+                if (isatRetrieve_(*isat_query, scalar_state, fluid_state, verbosity)) {
+                    return false;
+                }
+            }
+        }
+
         const auto [is_single_phase, newton_jacobian]
             = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
 
@@ -157,8 +171,13 @@ public:
             setPhaseMoleFractions_(fluid_state, gasPhaseIdx, vapour_composition);
         }
 
-        updateDerivatives_(scalar_state, fluid_state, eosRegionIdx, is_single_phase,
-                           newton_jacobian);
+        if (isat_query && !is_single_phase) {
+            isatRecord_(*isat_query, scalar_state, fluid_state, eosRegionIdx, newton_jacobian);
+        }
+        else {
+            updateDerivatives_(scalar_state, fluid_state, eosRegionIdx, is_single_phase,
+                               newton_jacobian);
+        }
 
         return is_single_phase;
     } //end solve
@@ -530,6 +549,363 @@ protected:
         }
         fluid_state.setLvalue(L_scalar);
         return {is_single_phase, newton_jacobian};
+    }
+
+    //! ISAT: the record axes ln p, T and every mole fraction; the state
+    //! variables of a sensitivity p_o, p_g, T and every mole fraction.
+    static constexpr int numIsatAxes = numComponents + 2;
+    static constexpr std::size_t numIsatStates = 3 + numComponents;
+    using IsatSensitivity = Dune::FieldMatrix<Scalar, numFlashUnknowns, numIsatStates>;
+
+    //! ISAT: one tabulated two-phase answer, the gradient of its ln K, its
+    //! sensitivities (dF/du)^-1 dF/ds and its trust region, a box of
+    //! half-widths radius around theta.
+    struct IsatRecord
+    {
+        std::array<Scalar, numIsatAxes> theta{};
+        std::array<Scalar, numIsatAxes> radius{};
+        std::array<Scalar, numComponents> ln_K{};
+        std::array<std::array<Scalar, numIsatAxes>, numComponents> ln_K_gradient{};
+        IsatSensitivity sensitivity;
+    };
+
+    //! ISAT: the records of one thread, indexed by a lattice of cells.
+    struct IsatTable
+    {
+        std::vector<IsatRecord> records;
+        std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells;
+        long queries = 0;
+        long retrieved = 0;
+        long grown = 0;
+        long added = 0;
+        long cleared = 0;
+
+        IsatTable() = default;
+        IsatTable(const IsatTable&) = delete;
+        IsatTable& operator=(const IsatTable&) = delete;
+
+        ~IsatTable()
+        {
+            if (PTFlashApproximations::get().printStatistics && queries > 0) {
+                std::cerr << "ISAT components " << numComponents << " queries " << queries
+                          << " retrieved " << retrieved << " grown " << grown << " added "
+                          << added << " cleared " << cleared << " records " << records.size()
+                          << std::endl;
+            }
+        }
+    };
+
+    static IsatTable& isatTable_()
+    {
+        thread_local IsatTable table;
+        return table;
+    }
+
+    //! ISAT: a query, with the record nearest to it that does not hold it.
+    struct IsatQuery
+    {
+        std::array<Scalar, numIsatAxes> theta{};
+        std::array<std::int64_t, 2> cell{};
+        int nearest = -1;
+    };
+
+    //! ISAT: the widths of the index cells and the largest half-widths of a
+    //! trust region: 0.02 in ln p, 1 K, 0.02 in each mole fraction.
+    static Scalar isatCellWidth_(const int axis)
+    {
+        return axis == 1 ? 1.0 : 0.02;
+    }
+
+    //! ISAT: the records are indexed by their cell in (ln p, T). A trust
+    //! region is at most one cell wide, so the records that can hold a
+    //! query are in its cell and the eight around it.
+    static std::uint64_t isatCellKey_(const std::int64_t pressure_cell,
+                                      const std::int64_t temperature_cell)
+    {
+        return (static_cast<std::uint64_t>(pressure_cell) << 32)
+            ^ (static_cast<std::uint64_t>(temperature_cell) & 0xffffffffULL);
+    }
+
+    template <class FlashFluidStateScalar>
+    static IsatQuery isatQuery_(const FlashFluidStateScalar& state)
+    {
+        IsatQuery query;
+        query.theta[0] = std::log(state.pressure(oilPhaseIdx));
+        query.theta[1] = state.temperature(0);
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            query.theta[2 + compIdx] = state.moleFraction(compIdx);
+        }
+        for (int axis = 0; axis < 2; ++axis) {
+            query.cell[axis]
+                = static_cast<std::int64_t>(std::floor(query.theta[axis] / isatCellWidth_(axis)));
+        }
+        return query;
+    }
+
+    //! ISAT: the linear prediction of ln K of a record at a query.
+    static std::array<Scalar, numComponents> isatPrediction_(const IsatRecord& record,
+                                                             const IsatQuery& query)
+    {
+        std::array<Scalar, numComponents> ln_K = record.ln_K;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            for (int axis = 0; axis < numIsatAxes; ++axis) {
+                ln_K[compIdx] += record.ln_K_gradient[compIdx][axis]
+                    * (query.theta[axis] - record.theta[axis]);
+            }
+        }
+        return ln_K;
+    }
+
+    /*!
+     * \brief The caller's phase compositions and liquid fraction with their
+     *        derivatives from the sensitivities S = (dF/du)^-1 dF/ds of
+     *        s = (p_o, p_g, T, z): du/ds = -S composed with the caller's
+     *        derivatives of s, as updateDerivativesTwoPhase_() (the
+     *        temperature only for a thermal flash).
+     */
+    template <class FlashFluidStateScalar, class FluidState>
+    static void isatApply_(const IsatSensitivity& sensitivity,
+                           const FlashFluidStateScalar& values,
+                           FluidState& fluid_state)
+    {
+        using InputEval = typename FluidState::ValueType;
+        const auto& oil_pressure = fluid_state.pressure(FluidSystem::oilPhaseIdx);
+        const auto& gas_pressure = fluid_state.pressure(FluidSystem::gasPhaseIdx);
+        [[maybe_unused]] const auto& input_temperature = fluid_state.temperature(0);
+        std::array<InputEval, numComponents> z;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            z[compIdx] = fluid_state.moleFraction(compIdx);
+        }
+        const auto with_derivatives = [&](const Scalar value, const unsigned unknown_idx) {
+            const auto& row = sensitivity[unknown_idx];
+            InputEval result = value;
+            if constexpr (!std::is_same_v<InputEval, Scalar>) {
+                for (unsigned idx = 0; idx < InputEval::numVars; ++idx) {
+                    double derivative = row[0] * oil_pressure.derivative(idx)
+                        + row[1] * gas_pressure.derivative(idx);
+                    if constexpr (isThermal) {
+                        derivative += row[2] * input_temperature.derivative(idx);
+                    }
+                    for (unsigned cIdx = 0; cIdx < numComponents; ++cIdx) {
+                        derivative += row[3 + cIdx] * z[cIdx].derivative(idx);
+                    }
+                    result.setDerivative(idx, -derivative);
+                }
+            }
+            return result;
+        };
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            fluid_state.setMoleFraction(oilPhaseIdx, compIdx,
+                with_derivatives(values.moleFraction(oilPhaseIdx, compIdx), compIdx));
+            fluid_state.setMoleFraction(gasPhaseIdx, compIdx,
+                with_derivatives(values.moleFraction(gasPhaseIdx, compIdx), compIdx + numComponents));
+            const Scalar x = values.moleFraction(oilPhaseIdx, compIdx);
+            if (x > 0) {
+                fluid_state.setKvalue(compIdx, values.moleFraction(gasPhaseIdx, compIdx) / x);
+            }
+        }
+        fluid_state.setLvalue(with_derivatives(values.L(), 2 * numComponents));
+    }
+
+    /*!
+     * \brief In-situ adaptive tabulation (Pope 1997), the retrieval: a query
+     *        inside the trust region of a record gets Rachford-Rice on the
+     *        record's linear prediction of ln K at its own composition, and
+     *        the derivatives of the record.
+     *
+     * Otherwise the query remembers the nearest record of its index cell,
+     * for isatRecord_() to grow or to add one.
+     *
+     * \return whether the query was answered
+     */
+    template <class FlashFluidStateScalar, class FluidState>
+    static bool isatRetrieve_(IsatQuery& query,
+                              const FlashFluidStateScalar& scalar_state,
+                              FluidState& fluid_state,
+                              const int verbosity)
+    {
+        auto& table = isatTable_();
+        ++table.queries;
+        Scalar nearest_distance = std::numeric_limits<Scalar>::infinity();
+        for (int neighbour = 0; neighbour < 9; ++neighbour) {
+        const auto cell = table.cells.find(isatCellKey_(query.cell[0] + neighbour / 3 - 1,
+                                                        query.cell[1] + neighbour % 3 - 1));
+        if (cell == table.cells.end()) {
+            continue;
+        }
+        for (const std::uint32_t index : cell->second) {
+            const IsatRecord& record = table.records[index];
+            Scalar distance = 0.;
+            for (int axis = 0; axis < numIsatAxes; ++axis) {
+                const Scalar offset = std::abs(query.theta[axis] - record.theta[axis]);
+                if (offset > 0.) {
+                    distance = std::max(distance, record.radius[axis] > 0.
+                        ? offset / record.radius[axis] : std::numeric_limits<Scalar>::infinity());
+                }
+            }
+            if (distance <= 1.) {
+                using ScalarVector = Dune::FieldVector<Scalar, numComponents>;
+                const auto ln_K = isatPrediction_(record, query);
+                ScalarVector K, z;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    K[compIdx] = std::exp(ln_K[compIdx]);
+                    z[compIdx] = scalar_state.moleFraction(compIdx);
+                }
+                Scalar L = 0.;
+                try {
+                    L = RachfordRice::solve(K, z, verbosity);
+                }
+                catch (const NumericalProblem&) {
+                    continue;
+                }
+                if (!(L > 0. && L < 1.)) {
+                    continue;
+                }
+                FlashFluidStateScalar answer = scalar_state;
+                computeLiquidVapor_(answer, L, K, z);
+                answer.setLvalue(L);
+                isatApply_(record.sensitivity, answer, fluid_state);
+                ++table.retrieved;
+                OPM_FLASH_COUNT(cacheHits);
+                return true;
+            }
+            if (distance < nearest_distance) {
+                nearest_distance = distance;
+                query.nearest = static_cast<int>(index);
+            }
+        }
+        }
+        return false;
+    }
+
+    /*!
+     * \brief ISAT, after a two-phase flash of a query it could not answer:
+     *        the derivatives of the answer, then either the trust region of
+     *        the nearest record grows to hold the query, where its
+     *        prediction of ln K is within the tolerance, or the answer
+     *        becomes a record.
+     */
+    template <class FlashFluidStateScalar, class FluidState>
+    static void isatRecord_(const IsatQuery& query,
+                            const FlashFluidStateScalar& scalar_state,
+                            FluidState& fluid_state,
+                            const unsigned eosRegionIdx,
+                            const std::optional<NewtonJacobian>& newton_jacobian)
+    {
+        const auto& settings = PTFlashApproximations::get();
+        const IsatSensitivity sensitivity
+            = isatSensitivity_(scalar_state, eosRegionIdx, newton_jacobian);
+        isatApply_(sensitivity, scalar_state, fluid_state);
+
+        std::array<Scalar, numComponents> ln_K;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar x = scalar_state.moleFraction(oilPhaseIdx, compIdx);
+            const Scalar y = scalar_state.moleFraction(gasPhaseIdx, compIdx);
+            if (!(x > 0.) || !(y > 0.)) {
+                return;
+            }
+            ln_K[compIdx] = std::log(y / x);
+        }
+        auto& table = isatTable_();
+        if (query.nearest >= 0) {
+            IsatRecord& record = table.records[query.nearest];
+            const auto predicted = isatPrediction_(record, query);
+            Scalar error = 0.;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                error = std::max(error, std::abs(predicted[compIdx] - ln_K[compIdx]));
+            }
+            if (error <= settings.isatTolerance) {
+                for (int axis = 0; axis < numIsatAxes; ++axis) {
+                    record.radius[axis] = std::min(
+                        std::max(record.radius[axis], std::abs(query.theta[axis] - record.theta[axis])),
+                        isatCellWidth_(axis));
+                }
+                ++table.grown;
+                return;
+            }
+        }
+        if (table.records.size() >= static_cast<std::size_t>(settings.isatRecords)) {
+            table.records.clear();
+            table.cells.clear();
+            ++table.cleared;
+        }
+        IsatRecord record;
+        record.theta = query.theta;
+        record.ln_K = ln_K;
+        record.sensitivity = sensitivity;
+        const Scalar pressure = scalar_state.pressure(oilPhaseIdx);
+        for (int axis = 0; axis < numIsatAxes; ++axis) {
+            record.radius[axis] = settings.isatInitial * isatCellWidth_(axis);
+        }
+        // d ln K_i / ds = (dy_i / ds) / y_i - (dx_i / ds) / x_i with du/ds = -S;
+        // d / d ln p = p (d / dp_o + d / dp_g).
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar x = scalar_state.moleFraction(oilPhaseIdx, compIdx);
+            const Scalar y = scalar_state.moleFraction(gasPhaseIdx, compIdx);
+            const auto gradient = [&](const unsigned state_idx) {
+                return -sensitivity[numComponents + compIdx][state_idx] / y
+                    + sensitivity[compIdx][state_idx] / x;
+            };
+            record.ln_K_gradient[compIdx][0] = pressure * (gradient(0) + gradient(1));
+            record.ln_K_gradient[compIdx][1] = gradient(2);
+            for (int otherIdx = 0; otherIdx < numComponents; ++otherIdx) {
+                record.ln_K_gradient[compIdx][2 + otherIdx] = gradient(3 + otherIdx);
+            }
+        }
+        table.cells[isatCellKey_(query.cell[0], query.cell[1])].push_back(
+            static_cast<std::uint32_t>(table.records.size()));
+        table.records.push_back(record);
+        ++table.added;
+    }
+
+    /*!
+     * \brief The sensitivities S = (dF/du)^-1 dF/ds of a converged two-phase
+     *        split in s = (p_o, p_g, T, z), as updateDerivativesTwoPhase_()
+     *        with the temperature always a state variable.
+     */
+    template <class FlashFluidStateScalar>
+    static IsatSensitivity isatSensitivity_(const FlashFluidStateScalar& fluid_state_scalar,
+                                            const unsigned eosRegionIdx,
+                                            const std::optional<NewtonJacobian>& newton_jacobian)
+    {
+        constexpr std::size_t num_equations = numFlashUnknowns;
+        constexpr std::size_t num_state_variables = numIsatStates;
+        using StateEval = Opm::DenseAd::Evaluation<double, num_state_variables>;
+        using StateComponentVector = Dune::FieldVector<StateEval, numComponents>;
+        using StateFluidState = Opm::CompositionalFluidState<StateEval, FluidSystem>;
+        StateFluidState state;
+        StateComponentVector composition;
+        state.setPressure(oilPhaseIdx, StateEval(fluid_state_scalar.pressure(oilPhaseIdx), 0));
+        state.setPressure(gasPhaseIdx, StateEval(fluid_state_scalar.pressure(gasPhaseIdx), 1));
+        state.setTemperature(StateEval(fluid_state_scalar.temperature(0), 2));
+        for (unsigned idx = 0; idx < numComponents; ++idx) {
+            composition[idx] = StateEval(fluid_state_scalar.moleFraction(idx), 3 + idx);
+            state.setMoleFraction(oilPhaseIdx, idx, fluid_state_scalar.moleFraction(oilPhaseIdx, idx));
+            state.setMoleFraction(gasPhaseIdx, idx, fluid_state_scalar.moleFraction(gasPhaseIdx, idx));
+            state.setKvalue(idx, fluid_state_scalar.K(idx));
+        }
+        state.setLvalue(fluid_state_scalar.L());
+        using StateParamCache = typename FluidSystem::template ParameterCache<StateEval>;
+        StateParamCache param_cache(eosRegionIdx);
+        for (unsigned phase_idx = 0; phase_idx < numMisciblePhases; ++phase_idx) {
+            param_cache.updatePhase(state, phase_idx);
+            for (unsigned comp_idx = 0; comp_idx < numComponents; ++comp_idx) {
+                state.setFugacityCoefficient(phase_idx, comp_idx,
+                    FluidSystem::fugacityCoefficient(state, param_cache, phase_idx, comp_idx));
+            }
+        }
+        IsatSensitivity state_jacobian;
+        Dune::FieldVector<Scalar, num_equations> state_residual;
+        assembleNewton_<StateFluidState, StateComponentVector, num_state_variables, num_equations>(
+            state, composition, state_jacobian, state_residual);
+        using UnknownJacobian = Dune::FieldMatrix<Scalar, num_equations, numFlashUnknowns>;
+        UnknownJacobian unknown_jacobian
+            = (newton_jacobian && newton_jacobian->state == jacobianState_(fluid_state_scalar))
+            ? newton_jacobian->jacobian
+            : compositionJacobian_(fluid_state_scalar, eosRegionIdx);
+        unknown_jacobian.invert();
+        state_jacobian.template leftmultiply<UnknownJacobian>(unknown_jacobian);
+        return state_jacobian;
     }
 
     using FlashTable = PTFlashTable<Scalar, FluidSystem>;
