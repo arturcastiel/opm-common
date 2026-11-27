@@ -2967,65 +2967,6 @@ protected:
     }
 
     /*!
-     * \brief The sum of the steps that successive substitution has still to
-     *        take, from its last three steps (newest first).
-     *
-     * Near convergence the steps follow the linear recurrence of the two
-     * dominant eigenvalues of the iteration,
-     * \f$ s_{n+1} + b_1 s_n + b_2 s_{n-1} = 0 \f$, with \f$b_1, b_2\f$ fitted
-     * to the last three steps by least squares. Summing the recurrence gives
-     *
-     * \f[ \sum_{m \ge 1} s_{n+m}
-     *     = -\frac{(b_1 + b_2)\, s_n + b_2\, s_{n-1}}{1 + b_1 + b_2}. \f]
-     *
-     * Where the two older steps are parallel, one eigenvalue
-     * \f$\lambda = s_n \cdot s_n / s_{n-1} \cdot s_n\f$ is used:
-     * \f$ \lambda s_n / (1 - \lambda) \f$.
-     *
-     * \return false where neither gives a finite sum of a contracting
-     *         iteration
-     */
-    template <class ComponentVector>
-    static bool extrapolateSubstitution_(const std::array<ComponentVector, 3>& steps,
-                                         ComponentVector& extrapolation)
-    {
-        using FieldType = typename ComponentVector::field_type;
-        const auto& [newest, middle, oldest] = steps;
-        const FieldType mm = middle * middle;
-        const FieldType mo = middle * oldest;
-        const FieldType oo = oldest * oldest;
-        const FieldType determinant = mm * oo - mo * mo;
-        bool found = false;
-        if (determinant > 1e-10 * mm * oo) {
-            const FieldType b1 = (-(middle * newest) * oo + mo * (oldest * newest)) / determinant;
-            const FieldType b2 = (-mm * (oldest * newest) + mo * (middle * newest)) / determinant;
-            const FieldType denominator = 1. + b1 + b2;
-            if (denominator > 1e-12) {
-                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    extrapolation[compIdx]
-                        = -((b1 + b2) * newest[compIdx] + b2 * middle[compIdx]) / denominator;
-                }
-                found = true;
-            }
-        }
-        if (!found) {
-            const FieldType eigenvalue = (newest * newest) / (middle * newest);
-            if (!(eigenvalue > 0. && eigenvalue < 1.)) {
-                return false;
-            }
-            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                extrapolation[compIdx] = newest[compIdx] * eigenvalue / (1. - eigenvalue);
-            }
-        }
-        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-            if (!std::isfinite(Opm::getValue(extrapolation[compIdx]))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    /*!
      * \brief Successive substitution for the two-phase compositions.
      *
      * Each step recomputes the compositions from the current ratios, then
