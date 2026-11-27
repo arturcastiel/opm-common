@@ -1384,6 +1384,58 @@ protected:
     static constexpr int numStateColumns = isThermal ? 3 : 2;
     using FugacityStateColumns = Dune::FieldMatrix<Scalar, numComponents, numStateColumns>;
 
+    //! Whether the fluid system gives the fugacity coefficients of a phase
+    //! with the composition derivatives of their logarithms on values.
+    static constexpr bool hasAnalyticFugacityDerivatives_
+        = requires(const CompositionalFluidState<Scalar, FluidSystem>& fluid_state,
+                   const typename FluidSystem::template ParameterCache<Scalar>& param_cache,
+                   std::array<Scalar, numComponents>& coefficients,
+                   std::array<std::array<Scalar, numComponents>, numComponents>* derivatives) {
+              FluidSystem::fugacityCoefficientsAndDerivatives(
+                  fluid_state, param_cache, 0u, coefficients, derivatives);
+          };
+
+    /*!
+     * \brief The composition blocks of fugacityDerivatives_() on values, from
+     *        the analytic composition derivatives of the fugacity
+     *        coefficients of the fluid system:
+     *        \f$A^L = \partial (f^L / p_o) / \partial \mathbf x\f$ and
+     *        \f$A^V = \partial (f^V / p_o) / \partial \mathbf y\f$, with
+     *        \f$\partial (f_i / p_o) / \partial w_j = (p_\alpha / p_o)\, \phi_i
+     *        (\delta_{ij} + w_i\, \partial \ln\phi_i / \partial w_j)\f$
+     *        for the mole fractions \f$\mathbf w\f$ of phase \f$\alpha\f$.
+     */
+    template <typename FlashFluidStateScalar>
+    static void analyticFugacityJacobians_(const FlashFluidStateScalar& fluid_state_scalar,
+                                           const unsigned eosRegionIdx,
+                                           ComponentMatrix& liquid_jacobian,
+                                           ComponentMatrix& vapour_jacobian)
+    {
+        using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
+        ParamCache param_cache(eosRegionIdx);
+        const Scalar pref = Opm::getValue(fluid_state_scalar.pressure(oilPhaseIdx));
+        for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
+                                        static_cast<unsigned>(gasPhaseIdx)}) {
+            param_cache.updatePhase(fluid_state_scalar, phaseIdx);
+            std::array<Scalar, numComponents> coefficients;
+            std::array<std::array<Scalar, numComponents>, numComponents> derivatives;
+            FluidSystem::fugacityCoefficientsAndDerivatives(
+                fluid_state_scalar, param_cache, phaseIdx, coefficients, &derivatives);
+            ComponentMatrix& jacobian
+                = phaseIdx == static_cast<unsigned>(oilPhaseIdx) ? liquid_jacobian : vapour_jacobian;
+            const Scalar pressure_ratio
+                = Opm::getValue(fluid_state_scalar.pressure(phaseIdx)) / pref;
+            for (unsigned i = 0; i < numComponents; ++i) {
+                const Scalar scaled = pressure_ratio * coefficients[i];
+                const Scalar w = Opm::getValue(fluid_state_scalar.moleFraction(phaseIdx, i));
+                for (unsigned j = 0; j < numComponents; ++j) {
+                    jacobian[i][j] = scaled * w * derivatives[i][j];
+                }
+                jacobian[i][i] += scaled;
+            }
+        }
+    }
+
     /*!
      * \brief The fugacity rows of the Jacobians of the flash residuals at a
      *        converged scalar state: \f$G = \partial ((f^L - f^V) / p_o) /
@@ -1634,6 +1686,14 @@ protected:
                     vapour_jacobian[row][col] = -jacobian[numComponents + row][numComponents + col];
                 }
             }
+        }
+        else if constexpr (hasAnalyticFugacityDerivatives_) {
+            // The fugacity rows of dF/du on values; only those of dF/ds need
+            // automatic differentiation.
+            analyticFugacityJacobians_(fluid_state_scalar, eosRegionIdx, liquid_jacobian,
+                                       vapour_jacobian);
+            fugacityDerivatives_<false>(
+                fluid_state_scalar, eosRegionIdx, liquid_jacobian, vapour_jacobian, fugacity_state);
         }
         else {
             fugacityDerivatives_<true>(
