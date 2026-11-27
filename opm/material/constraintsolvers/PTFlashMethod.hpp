@@ -38,7 +38,7 @@ namespace Opm
  * \brief The nonlinear solver used for the two-phase vapour-liquid compositions.
  */
 enum class PTFlashMethod {
-    //! Successive substitution.
+    //! Successive substitution, extrapolated near critical points.
     Ssi,
     //! Newton's method.
     Newton,
