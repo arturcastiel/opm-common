@@ -96,6 +96,9 @@ class PTFlash
     // finishes a converged split. A larger one means an ill-conditioned split,
     // whose converged iterate stands.
     static constexpr Scalar polishStepLimit = 1e-5;
+    // The least sum of ln^2 K of the trial ratios a single phase keeps for its
+    // next stability test, far above the collapse onto the feed.
+    static constexpr Scalar trialRatioMeasure = 1e-2;
 
 public:
     /*!
@@ -127,7 +130,7 @@ public:
 
         scalar_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
 
-        const auto [is_single_phase, newton_jacobian]
+        const auto [is_single_phase, newton_jacobian, keeps_trial_ratios]
             = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
 
         // Transfer the converged values before reconstructing their derivatives.
@@ -137,7 +140,7 @@ public:
             const auto vapour_mole_fraction = scalar_state.moleFraction(gasPhaseIdx, compIdx);
             fluid_state.setMoleFraction(gasPhaseIdx, compIdx, vapour_mole_fraction);
             // Callers warm-start the next flash from these, see flashScalar_().
-            if (!is_single_phase) {
+            if (!is_single_phase || keeps_trial_ratios) {
                 fluid_state.setKvalue(compIdx, scalar_state.K(compIdx));
             }
         }
@@ -238,6 +241,9 @@ protected:
     {
         bool single_phase;
         std::optional<NewtonJacobian> newton_jacobian;
+        //! A single phase whose K are the ratios of its stability trial
+        //! closest to splitting, see phaseStabilityTest_().
+        bool keeps_trial_ratios = false;
     };
 
     //! flash_solve_scalar(), also returning the composition Jacobian when
@@ -265,11 +271,14 @@ protected:
         // Here, a cold start means there is no usable previous two-phase split
         // (L is outside (0, 1)); a warm start reuses previous K and L values.
         const bool is_cold_start = L_scalar <= 0 || L_scalar >= 1;
+        // The ratios of the stability trial that came closest to splitting a
+        // stable mixture. They start the next test of the same mixture.
+        std::optional<ScalarVector> trial_ratios;
         if (is_cold_start) {
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
             }
-            phaseStabilityTest_(
+            trial_ratios = phaseStabilityTest_(
                 is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
         }
         if (verbosity >= 1) {
@@ -383,7 +392,7 @@ protected:
                 for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                     K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
                 }
-                phaseStabilityTest_(
+                trial_ratios = phaseStabilityTest_(
                     is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
                 if (!is_single_phase) {
                     OPM_FLASH_COUNT(splitRetries);
@@ -417,10 +426,17 @@ protected:
                 // Cell is one-phase. Use Li's phase labeling method to see if it's liquid or vapor
                 L_scalar = li_single_phase_label_(fluid_state, z_scalar, eosRegionIdx, verbosity);
             }
+            // The next test of this cell starts from its trial closest to
+            // splitting. Without one, the result keeps the incoming ratios:
+            // ratios near one would start the next stability test at its
+            // trivial solution.
+            if (trial_ratios) {
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    fluid_state.setKvalue(compIdx, (*trial_ratios)[compIdx]);
+                }
+            }
         } else {
-            // The converged ratios seed the next warm start. A single-phase
-            // result keeps the incoming ones: ratios near one would start the
-            // next stability test at its trivial solution.
+            // The converged ratios seed the next warm start.
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 const auto liquid_mole_fraction = fluid_state.moleFraction(oilPhaseIdx, compIdx);
                 if (liquid_mole_fraction > 0) {
@@ -431,7 +447,7 @@ protected:
             }
         }
         fluid_state.setLvalue(L_scalar);
-        return {is_single_phase, newton_jacobian};
+        return {is_single_phase, newton_jacobian, is_single_phase && trial_ratios.has_value()};
     }
 
     //! \brief Li's pseudo-critical temperature, the critical temperatures
@@ -581,7 +597,8 @@ protected:
      * \param verbosity Level of debug logging.
      */
     template <class FlashFluidState, class ComponentVector>
-    static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity)
+    static std::optional<ComponentVector>
+    phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity)
     {
         OPM_FLASH_COUNT(stabilityTests);
         bool liquid_trial_is_trivial, vapour_trial_is_trivial;
@@ -624,11 +641,28 @@ protected:
 
         // Neither trial phase found a negative tangent-plane distance.
         isStable = liquid_trial_finds_no_instability && vapour_trial_finds_no_instability;
+        std::optional<ComponentVector> nearest_trial_ratios;
         if (isStable) {
             // A single phase has the feed composition under either phase label.
             for (int compIdx=0; compIdx<numComponents; ++compIdx){
                 fluid_state.setMoleFraction(gasPhaseIdx, compIdx, z[compIdx]);
                 fluid_state.setMoleFraction(oilPhaseIdx, compIdx, z[compIdx]);
+            }
+            // The trial that ended at a stationary point away from the feed
+            // with the larger mole-number sum came closest to splitting. Its
+            // ratios start the next test of the same mixture there. Ratios
+            // that are not clearly away from one could start that test at
+            // its trivial solution and are not kept.
+            const auto distinct = [](const ComponentVector& ratios) {
+                const Scalar measure = trivialSolutionMeasure_(ratios);
+                return measure >= trialRatioMeasure && std::isfinite(measure);
+            };
+            const bool vapour_kept = !vapour_trial_is_trivial && distinct(vapour_trial_k);
+            const bool liquid_kept = !liquid_trial_is_trivial && distinct(liquid_trial_k);
+            if (vapour_kept && (!liquid_kept || !(liquid_trial_sum > vapour_trial_sum))) {
+                nearest_trial_ratios = vapour_trial_k;
+            } else if (liquid_kept) {
+                nearest_trial_ratios = liquid_trial_k;
             }
         }
         // The two stationary trial compositions seed the equilibrium ratios.
@@ -642,6 +676,7 @@ protected:
                 }
             }
         }
+        return nearest_trial_ratios;
     }
 
     template <class ComponentVector>
