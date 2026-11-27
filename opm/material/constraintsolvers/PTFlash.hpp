@@ -171,7 +171,7 @@ public:
             if (PTFlashApproximations::get().isatTolerance > 0.
                 && scalar_state.pressure(oilPhaseIdx) == scalar_state.pressure(gasPhaseIdx)) {
                 isat_query = isatQuery_(scalar_state);
-                if (isatRetrieve_(*isat_query, scalar_state, fluid_state, eosRegionIdx, verbosity)) {
+                if (isatRetrieve_(*isat_query, scalar_state, fluid_state, eosRegionIdx)) {
                     return false;
                 }
             }
@@ -782,8 +782,7 @@ protected:
     static bool isatRetrieve_(IsatQuery& query,
                               const FlashFluidStateScalar& scalar_state,
                               FluidState& fluid_state,
-                              const unsigned eosRegionIdx,
-                              const int verbosity)
+                              const unsigned eosRegionIdx)
     {
         auto& table = isatTable_();
         ++table.queries;
