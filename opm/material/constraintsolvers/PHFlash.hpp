@@ -314,11 +314,29 @@ struct PHFlash {
                                                               : std::nullopt};
         };
 
+        // The trials of the bracket search need values only: with the
+        // built-in provider they flash a value-only copy of the state, without
+        // the derivative pass of PTFlash::solve. The state itself is flashed
+        // at the solution.
+        ScalarState trialState;
+        for (const auto phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+            trialState.setPressure(phaseIdx, getValue(fluidState.pressure(phaseIdx)));
+        }
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            trialState.setMoleFraction(compIdx, getValue(fluidState.moleFraction(compIdx)));
+        }
+
         // r = H(T) - hSpec; empty where it cannot be evaluated at T or is not
         // finite.
         auto evaluate = [&](const Scalar T) -> std::optional<Scalar> {
             if (!searchWithoutFlash) {
-                return residualAt(T);
+                if constexpr (builtInProvider) {
+                    return flashedResidual(trialState, T, hSpec, cfg, warmStart, twoPhaseMethod,
+                                           ptTolerance, eosRegionIdx, verbosity);
+                }
+                else {
+                    return residualAt(T);
+                }
             }
             if (const auto trial = caloricTrial(T)) {
                 return trial->trial.residual;
@@ -543,6 +561,28 @@ private:
     //! the residual decides.
     static constexpr Scalar slopeStep = 1e-3;
 
+    //! The value-only state the trials of the bracket search are flashed on.
+    using ScalarState = CompositionalFluidState<Scalar, FluidSystem>;
+
+    //! The isothermal flash: on a value-only state without the derivative
+    //! pass, on any other with it.
+    template <class FluidState>
+    static void flash(FluidState& fluidState,
+                      const PTFlashMethod twoPhaseMethod,
+                      const Scalar ptTolerance,
+                      const unsigned eosRegionIdx,
+                      const int verbosity)
+    {
+        using Flash = PTFlash<Scalar, FluidSystem, true>;
+        if constexpr (std::is_same_v<typename FluidState::ValueType, Scalar>) {
+            Flash::flash_solve_scalar(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx,
+                                      verbosity);
+        }
+        else {
+            Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
+        }
+    }
+
     //! The state of the Newton stage: temperature is the one AD variable.
     using SearchEval = DenseAd::Evaluation<Scalar, 1>;
     using SearchState = CompositionalFluidState<SearchEval, FluidSystem>;
@@ -759,7 +799,6 @@ private:
                                                  const int verbosity,
                                                  const SplitReuse reuse = SplitReuse::none)
     {
-        using Flash = PTFlash<Scalar, FluidSystem, true>;
         using ValueType = typename FluidState::ValueType;
 
         OPM_FLASH_COUNT(phEvaluations);
@@ -771,7 +810,7 @@ private:
         if (warmStart.seed(fluidState, T, reuse)) {
             tested = !warmStart.passedSplitOn();
             try {
-                Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
+                flash(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
                 solved = true;
             }
             catch (const std::runtime_error&) {
@@ -788,7 +827,7 @@ private:
                     fluidState.setKvalue(compIdx, fluidState.wilsonK_(compIdx, eosRegionIdx));
                 }
                 fluidState.setLvalue(ValueType(-1.0));
-                Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
+                flash(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
                 tested = true;
             }
             warmStart.store(fluidState, T, tested);

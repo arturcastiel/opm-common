@@ -80,6 +80,7 @@
 
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace Opm {
 
@@ -268,8 +269,11 @@ struct MixtureEnthalpy {
         Scalar hGas = Opm::getValue(phaseEnthalpy(fluidState, FluidSystem::gasPhaseIdx, cpTable));
         if (model == EnthalpyModel::eos_departure) {
             if (L > 0.0 && L < 1.0) {
-                hOil += phaseResidualEnthalpy(fluidState, FluidSystem::oilPhaseIdx, eosRegionIdx);
-                hGas += phaseResidualEnthalpy(fluidState, FluidSystem::gasPhaseIdx, eosRegionIdx);
+                // Each phase on its own root, from one parameter cache.
+                const auto [onLiquidRoot, onVapourRoot] = sumLnPhiOnBothRoots_(
+                    fluidState, FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx, eosRegionIdx);
+                hOil += residualEnthalpy_(fluidState, FluidSystem::oilPhaseIdx, onLiquidRoot);
+                hGas += residualEnthalpy_(fluidState, FluidSystem::gasPhaseIdx, onVapourRoot);
             }
             else if (L > 0.0)
                 hOil += stableRootResidualEnthalpy_(fluidState, FluidSystem::oilPhaseIdx,
@@ -337,6 +341,21 @@ private:
         using ParamCache = typename FluidSystem::template ParameterCache<Eval>;
 
         ParamCache paramCache(eosRegionIdx);
+        return phaseSumLnPhi_(fluidState, paramCache, phaseIdx);
+    }
+
+    /*!
+     * \brief phaseSumLnPhi_() with a parameter cache that the call updates for
+     *        phase phaseIdx.
+     */
+    template <class FluidState, class ParamCache>
+    static typename FluidState::ValueType
+    phaseSumLnPhi_(const FluidState& fluidState,
+                   ParamCache& paramCache,
+                   const unsigned phaseIdx)
+    {
+        using Eval = typename FluidState::ValueType;
+
         paramCache.updatePhase(fluidState, phaseIdx);
 
         const Eval& T = fluidState.temperature(phaseIdx);
@@ -373,11 +392,22 @@ private:
         const Eval1 p = Eval1::createConstant(Opm::getValue(fluidState.pressure(phaseIdx)));
         seeded.setPressure(FluidSystem::oilPhaseIdx, p);
         seeded.setPressure(FluidSystem::gasPhaseIdx, p);
+        seedComposition_(seeded, fluidState, phaseIdx, rootIdx);
+        return seeded;
+    }
+
+    //! The composition of phase phaseIdx as phase rootIdx of a seeded copy.
+    template <class FluidState>
+    static void seedComposition_(CompositionalFluidState<DenseAd::Evaluation<Scalar, 1>, FluidSystem>& seeded,
+                                 const FluidState& fluidState,
+                                 const unsigned phaseIdx,
+                                 const unsigned rootIdx)
+    {
+        using Eval1 = DenseAd::Evaluation<Scalar, 1>;
         for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
             seeded.setMoleFraction(rootIdx, compIdx,
                 Eval1::createConstant(Opm::getValue(fluidState.moleFraction(phaseIdx, compIdx))));
         }
-        return seeded;
     }
 
     /*!
@@ -395,6 +425,33 @@ private:
     {
         return phaseSumLnPhi_(temperatureSeededCopy_(fluidState, phaseIdx, rootIdx),
                               rootIdx, eosRegionIdx);
+    }
+
+    /*!
+     * \brief sumLnPhi_() of the composition of phase liquidIdx on the liquid
+     *        root and of phase vapourIdx on the vapour root, from one
+     *        parameter cache: both phases are at the same temperature and
+     *        pressure, so a cache that shares the pure-component parameters
+     *        between its phases computes them once.
+     */
+    template <class FluidState>
+    static std::pair<DenseAd::Evaluation<Scalar, 1>, DenseAd::Evaluation<Scalar, 1>>
+    sumLnPhiOnBothRoots_(const FluidState& fluidState,
+                         const unsigned liquidIdx,
+                         const unsigned vapourIdx,
+                         const unsigned eosRegionIdx)
+    {
+        using Eval1 = DenseAd::Evaluation<Scalar, 1>;
+        using ParamCache = typename FluidSystem::template ParameterCache<Eval1>;
+        constexpr unsigned oil = FluidSystem::oilPhaseIdx;
+        constexpr unsigned gas = FluidSystem::gasPhaseIdx;
+
+        auto seeded = temperatureSeededCopy_(fluidState, liquidIdx, oil);
+        seedComposition_(seeded, fluidState, vapourIdx, gas);
+        ParamCache paramCache(eosRegionIdx);
+        const Eval1 onLiquidRoot = phaseSumLnPhi_(seeded, paramCache, oil);
+        const Eval1 onVapourRoot = phaseSumLnPhi_(seeded, paramCache, gas);
+        return {onLiquidRoot, onVapourRoot};
     }
 
     //! -R T^2 d/dT [sum_i w_i ln(phi_i)] of phase phaseIdx, from sumLnPhi_.
@@ -418,8 +475,8 @@ private:
                                               const unsigned phaseIdx,
                                               const unsigned eosRegionIdx)
     {
-        const auto onLiquidRoot = sumLnPhi_(fluidState, phaseIdx, FluidSystem::oilPhaseIdx, eosRegionIdx);
-        const auto onVapourRoot = sumLnPhi_(fluidState, phaseIdx, FluidSystem::gasPhaseIdx, eosRegionIdx);
+        const auto [onLiquidRoot, onVapourRoot]
+            = sumLnPhiOnBothRoots_(fluidState, phaseIdx, phaseIdx, eosRegionIdx);
         return residualEnthalpy_(fluidState, phaseIdx,
                                  onLiquidRoot.value() <= onVapourRoot.value() ? onLiquidRoot
                                                                               : onVapourRoot);
