@@ -213,6 +213,11 @@ public:
     }
 
 protected:
+    //! The parameter cache of the scalar stages of a flash.
+    template <class FlashFluidState>
+    using StageCache =
+        typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
+
     static constexpr std::size_t numFlashUnknowns = numMisciblePhases * numMiscibleComponents + 1;
     // x, y and L, then both phase pressures and the temperature.
     using JacobianState = std::array<Scalar, numFlashUnknowns + 3>;
@@ -243,6 +248,11 @@ protected:
                                           const int verbosity)
     {
         std::optional<NewtonJacobian> newton_jacobian;
+        // One parameter cache for every scalar stage: temperature and the
+        // phase pressures are fixed, so it computes the pure-component
+        // parameters once for the flash. Each stage updates the phases it
+        // evaluates before it reads them.
+        StageCache<FluidState> stage_cache(eosRegionIdx);
         // States without a physical two-phase fraction require stability
         // analysis. Every completed split is classified below.
         bool is_single_phase = false;
@@ -262,8 +272,8 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
             }
-            phaseStabilityTest_(
-                is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
+            phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
+                                verbosity, &stage_cache);
         }
         if (verbosity >= 1) {
             OpmLog::debug(fmt::format("Inputs after stability test are K = [{}], L = [{}], z = [{}], P = {}, and T = {}",
@@ -279,7 +289,7 @@ protected:
                     L_scalar = RachfordRice::solve(K_scalar, z_scalar, verbosity);
                     newton_jacobian = flash_2ph(z_scalar, twoPhaseMethod, K_scalar, L_scalar,
                                                 fluid_state, flash_tolerance, eosRegionIdx,
-                                                verbosity);
+                                                verbosity, &stage_cache);
                     keepHeavierPhaseInOilSlot_(z_scalar,
                                                twoPhaseMethod,
                                                K_scalar,
@@ -288,7 +298,8 @@ protected:
                                                flash_tolerance,
                                                eosRegionIdx,
                                                verbosity,
-                                               newton_jacobian);
+                                               newton_jacobian,
+                                               &stage_cache);
                     return true;
                 }
                 catch (const NumericalProblem& error) {
@@ -352,8 +363,8 @@ protected:
                 for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                     K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
                 }
-                phaseStabilityTest_(
-                    is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
+                phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
+                                    eosRegionIdx, verbosity, &stage_cache);
                 if (!is_single_phase) {
                     OPM_FLASH_COUNT(splitRetries);
                     // Stability found a distinct trial phase and returned a
@@ -442,7 +453,8 @@ protected:
                                            const Scalar flash_tolerance,
                                            const unsigned eosRegionIdx,
                                            int verbosity,
-                                           std::optional<NewtonJacobian>& newton_jacobian)
+                                           std::optional<NewtonJacobian>& newton_jacobian,
+                                           StageCache<FlashFluidState>* stage_cache = nullptr)
     {
         const auto phaseTemperature = [&fluid_state, eosRegionIdx](int phaseIdx) {
             return liPseudoCriticalTemperature_(
@@ -484,7 +496,7 @@ protected:
             return;
         }
         newton_jacobian = flash_2ph(z, method, K, L, fluid_state, flash_tolerance, eosRegionIdx,
-                                    verbosity);
+                                    verbosity, stage_cache);
         // Newton can return to the swapped split; swapping again would not end.
         if (!(L > 0 && L < 1) || phasesCoincide_(fluid_state) || phasesSwapped()) {
             OPM_THROW_NOLOG(NumericalProblem,
@@ -545,7 +557,8 @@ protected:
      * \param verbosity Level of debug logging.
      */
     template <class FlashFluidState, class ComponentVector>
-    static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity)
+    static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity,
+                                    StageCache<FlashFluidState>* stage_cache = nullptr)
     {
         OPM_FLASH_COUNT(stabilityTests);
         bool liquid_trial_is_trivial, vapour_trial_is_trivial;
@@ -566,7 +579,8 @@ protected:
                         z,
                         /*is_vapour_trial=*/true,
                         eosRegionIdx,
-                        verbosity);
+                        verbosity,
+                        stage_cache);
         const bool vapour_trial_finds_no_instability
             = (vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial;
 
@@ -582,7 +596,8 @@ protected:
                         z,
                         /*is_vapour_trial=*/false,
                         eosRegionIdx,
-                        verbosity);
+                        verbosity,
+                        stage_cache);
         const bool liquid_trial_finds_no_instability
             = (liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial;
 
@@ -708,7 +723,8 @@ protected:
                                 const ComponentVector& z,
                                 bool is_vapour_trial,
                                 const unsigned eosRegionIdx,
-                                int verbosity)
+                                int verbosity,
+                                StageCache<FlashFluidState>* stage_cache = nullptr)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
@@ -742,8 +758,12 @@ protected:
         // The trial's parameter cache lives across the iterations: temperature
         // and pressure are fixed, so it computes the pure-component parameters
         // once. It evaluates the reference phase first, whose pure parameters
-        // the trial phase then takes.
-        ParamCache trial_param_cache(eosRegionIdx);
+        // the trial phase then takes. A flash hands its stages one cache.
+        std::optional<ParamCache> own_param_cache;
+        if (stage_cache == nullptr) {
+            own_param_cache.emplace(eosRegionIdx);
+        }
+        ParamCache& trial_param_cache = stage_cache ? *stage_cache : *own_param_cache;
 
         // The reference state is the feed: its fugacities do not change while
         // the trial phase grows, so they are evaluated once.
@@ -885,7 +905,9 @@ protected:
                           FluidState& fluid_state_scalar,
                           const Scalar flash_tolerance,
                           const unsigned eosRegionIdx,
-                          int verbosity = 0) -> std::optional<NewtonJacobian> {
+                          int verbosity = 0,
+                          StageCache<FluidState>* stage_cache = nullptr)
+        -> std::optional<NewtonJacobian> {
         if (verbosity >= 1) {
             OpmLog::debug(fmt::format("Solve the phase compositions from K = [{}] and L = {}",
                                       fmt::join(K_scalar, " "),
@@ -916,11 +938,11 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug("Calculate composition using Successive Substitution.");
             }
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
+            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity, stage_cache);
             break;
 
         case PTFlashMethod::SsiNewton:
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
+            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity, stage_cache);
             if (!converged && at_endpoint()) {
                 if (verbosity >= 1) {
                     OpmLog::debug("Successive substitution is still at a Rachford-Rice "
@@ -933,7 +955,8 @@ protected:
                                                                false,
                                                                flash_tolerance,
                                                                eosRegionIdx,
-                                                               verbosity);
+                                                               verbosity,
+                                                               stage_cache);
             } else if (!converged) {
                 // In this method Newton is an accelerator, not the
                 // guarantee: when its composition update fails to converge —
@@ -952,7 +975,7 @@ protected:
                             "Newton did not finish the composition update ({}); "
                             "switching back to successive substitution.", error.what()));
                     }
-                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
+                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity, stage_cache);
                 };
                 try {
                     newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
@@ -1618,7 +1641,8 @@ protected:
                                                    const bool run_newton_afterwards,
                                                    const Scalar flash_tolerance,
                                                    const unsigned eosRegionIdx,
-                                                   const int verbosity)
+                                                   const int verbosity,
+                                                   StageCache<FlashFluidState>* stage_cache = nullptr)
     {
         // Limit conditioning passes before Newton; standalone substitution runs longer.
         const int max_iterations = run_newton_afterwards ? 5 : 100;
@@ -1649,9 +1673,14 @@ protected:
         }
         std::string rejection;
         // One parameter cache for all steps: temperature and pressure are
-        // fixed, so it computes the pure-component parameters once.
-        using ParamCache = typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
-        ParamCache paramCache(eosRegionIdx);
+        // fixed, so it computes the pure-component parameters once. A flash
+        // hands its stages one cache.
+        using ParamCache = StageCache<FlashFluidState>;
+        std::optional<ParamCache> own_param_cache;
+        if (stage_cache == nullptr) {
+            own_param_cache.emplace(eosRegionIdx);
+        }
+        ParamCache& paramCache = stage_cache ? *stage_cache : *own_param_cache;
         for (int iteration = 0; iteration < max_iterations; ++iteration) {
             OPM_FLASH_COUNT(ssiIterations);
             // Compute (normalized) liquid and vapor mole fractions
