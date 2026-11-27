@@ -281,6 +281,11 @@ struct PHFlash {
                                                      : Scalar(0.5) * (tLo + tHi);
 
         WarmStart warmStart(std::min(Scalar(0.1) * (tHi - tLo), Scalar(15.0)));
+        // The ratios of an incoming two-phase state seed the first flashes
+        // of the Newton stages, K only.
+        if (cfg.newtonStart) {
+            warmStart.storeIncoming(fluidState, start);
+        }
 
         auto residualAt = [&](const Scalar T) {
             using ValueType = typename FluidState::ValueType;
@@ -552,6 +557,21 @@ private:
             }
             fluidState.setLvalue(ValueType(-1.0)); // rule 1
             return true;
+        }
+
+        //! Cache the equilibrium ratios that a two-phase incoming state
+        //! carries (L in (0, 1), every K positive and finite) for a flash at
+        //! T. As the converged ratios of a trial, they seed K only (rule 1).
+        template <class FluidState>
+        void storeIncoming(const FluidState& fluidState, const Scalar T)
+        {
+            const Scalar L = getValue(fluidState.L());
+            valid = L > 0.0 && L < 1.0;
+            for (int compIdx = 0; valid && compIdx < numComponents; ++compIdx) {
+                K[compIdx] = getValue(fluidState.K(compIdx));
+                valid = K[compIdx] > 0.0 && std::isfinite(K[compIdx]);
+            }
+            temperature = T;
         }
 
         //! Cache the converged split of a state flashed at T, if it qualifies.
