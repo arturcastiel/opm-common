@@ -652,7 +652,7 @@ BOOST_AUTO_TEST_CASE(NewtonShortensAStepWithoutAFiniteEos)
         MethaneLimitComponentVector K;
         for (int compIdx = 0; compIdx < MethaneLimitFluidSystem::numComponents; ++compIdx) {
             fs.setMoleFraction(compIdx, z[compIdx]);
-            K[compIdx] = fs.wilsonK_(compIdx);
+            K[compIdx] = fs.wilsonK_(compIdx, /*eosRegionIdx=*/0);
         }
         Scalar L = 0.9;
         const auto newton_jacobian

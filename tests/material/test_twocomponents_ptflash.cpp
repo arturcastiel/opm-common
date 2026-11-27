@@ -347,12 +347,12 @@ BOOST_AUTO_TEST_CASE(NewtonFromStabilityRatiosF2)
         fs.setTemperature(480.);
         for (int compIdx = 0; compIdx < numComponentsF2; ++compIdx) {
             fs.setMoleFraction(compIdx, z[compIdx]);
-            fs.setKvalue(compIdx, fs.wilsonK_(compIdx));
+            fs.setKvalue(compIdx, fs.wilsonK_(compIdx, /*eosRegionIdx=*/0));
         }
         fs.setLvalue(1.);
         try {
             const auto [single_phase, newton_jacobian] = ExposedPtFlashF2::flashScalar_(
-                fs, Opm::PTFlashMethod::Newton, testCase.tolerance, testCase.eos_type, 0);
+                fs, Opm::PTFlashMethod::Newton, testCase.tolerance, /*eosRegionIdx=*/0, 0);
             // Substitution leaves no Newton Jacobian.
             if (single_phase != hybrid.single_phase || (!single_phase && !newton_jacobian)
                 || std::abs(fs.L() - hybrid.L) > PARITY_TOLERANCE) {
