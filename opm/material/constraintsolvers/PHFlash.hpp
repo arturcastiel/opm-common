@@ -151,7 +151,7 @@ struct PHFlashConfig {
     //! temperature and phase split before the bracket search. Off by default:
     //! the bracket search alone reads only the pressure and the overall
     //! composition of the incoming state.
-    bool newtonStart = false;
+    bool newtonStart = true;
 };
 
 /*!

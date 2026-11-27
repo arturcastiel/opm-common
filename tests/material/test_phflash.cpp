@@ -109,6 +109,7 @@ PhFlashF1::Config makeConfigF1(const EnthalpyModel model)
     cfg.model = model;
     cfg.tempMin = 250.;
     cfg.tempMax = 600.;
+    cfg.newtonStart = false; // the bracket search alone
     return cfg;
 }
 
