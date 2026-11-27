@@ -1295,6 +1295,48 @@ BOOST_AUTO_TEST_CASE(TwoPhaseSplitF2)
     }
 }
 
+BOOST_AUTO_TEST_CASE(RatiosOnlyF2)
+{
+    // Two-phase states that carry their equilibrium ratios and liquid
+    // fraction but not their phase compositions, as a caller that keeps K and
+    // L between flashes: the combined iteration starts from the compositions
+    // they give, to the state that the bracket search alone finds.
+    const auto cfg = departureConfigF2();
+    auto bracketOnly = cfg;
+    bracketOnly.newtonStart = false;
+    constexpr double pressure = 50e5;
+    for (const double Tstar : {300., 380.}) {
+        const double hSpec = enthalpyF2(pressure, Tstar);
+        auto reference = makeInitialState<FluidSystemF2, EvaluationF2>(pressure, Tstar, f2Z);
+        BOOST_REQUIRE(PhFlashF2::solve(reference, hSpec, bracketOnly, PTFlashMethod::Ssi,
+                                       ptTolerance, /*eosRegionIdx=*/0));
+        for (const double start : {Tstar, Tstar - 20., Tstar - 1., Tstar + 1., Tstar + 20.}) {
+            BOOST_TEST_CONTEXT(Tstar << " K from " << start << " K") {
+                auto fs = carriedState<FluidSystemF2, EvaluationF2>(pressure, start, f2Z);
+                const double L0 = Opm::getValue(fs.L());
+                BOOST_REQUIRE(L0 > 0. && L0 < 1.);
+                for (int compIdx = 0; compIdx < numComponentsF2; ++compIdx) {
+                    for (const auto phaseIdx : {FluidSystemF2::oilPhaseIdx,
+                                                FluidSystemF2::gasPhaseIdx}) {
+                        fs.setMoleFraction(phaseIdx, compIdx, EvaluationF2(0.));
+                    }
+                }
+                BOOST_CHECK(solvedFromSplit<PhFlashF2>(fs, hSpec, cfg));
+                BOOST_CHECK_SMALL(Opm::getValue(fs.temperature(0)) - Tstar, roundTripTolerance);
+                BOOST_CHECK_SMALL(Opm::getValue(fs.L()) - Opm::getValue(reference.L()), 1e-6);
+                for (int compIdx = 0; compIdx < numComponentsF2; ++compIdx) {
+                    for (const auto phaseIdx : {FluidSystemF2::oilPhaseIdx,
+                                                FluidSystemF2::gasPhaseIdx}) {
+                        const double w = Opm::getValue(fs.moleFraction(phaseIdx, compIdx));
+                        const double ref = Opm::getValue(reference.moleFraction(phaseIdx, compIdx));
+                        BOOST_CHECK_SMALL(w - ref, 1e-6);
+                    }
+                }
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(SinglePhaseStatesF1)
 {
     // A liquid (the equimolar feed at 200 bar) and a vapour (a methane-rich

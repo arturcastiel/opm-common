@@ -973,7 +973,10 @@ private:
      *        without an isothermal flash.
      *
      * A two-phase split (0 < L < 1, positive x and y, distinct phases) starts
-     * splitNewton() from the temperature start. Where that converges to a
+     * splitNewton() from the temperature start. A two-phase state that
+     * carries its equilibrium ratios K and L but not its phase compositions
+     * (either phase does not sum to one) starts from x = z / (L + (1 - L) K)
+     * and y = K x, each normalised. Where splitNewton() converges to a
      * liquid fraction outside (0, 1), singlePhaseNewton() goes on from its
      * temperature. A single-phase state as PTFlash leaves it (L = 0 or 1,
      * x = y summing to one) starts singlePhaseNewton().
@@ -1013,6 +1016,12 @@ private:
             temperature = singlePhaseNewton(fluidState, start, hSpec, tLo, tHi, cfg, eosRegionIdx);
         }
         else {
+            const auto sumsToOne = [](const std::array<Scalar, numComponents>& w) {
+                return std::abs(std::accumulate(w.begin(), w.end(), Scalar(0.0)) - 1.0) <= 1e-6;
+            };
+            if (L > 0.0 && L < 1.0 && !(sumsToOne(x) && sumsToOne(y))) {
+                splitFromRatios(fluidState, L, x, y);
+            }
             const auto inUnitInterval = [](const Scalar w) { return w > 0.0 && w <= 1.0; };
             if (!(L > 0.0 && L < 1.0) || !std::ranges::all_of(x, inUnitInterval)
                 || !std::ranges::all_of(y, inUnitInterval) || phasesCoincide(x, y))
@@ -1039,6 +1048,43 @@ private:
             return twoPhase;
         }
         return SplitSolution{*temperature, -1.0};
+    }
+
+    /*!
+     * \brief Phase compositions x = z / (L + (1 - L) K) and y = K x of the
+     *        equilibrium ratios and the liquid fraction L of the state, each
+     *        normalised to sum to one. A ratio that is not positive and finite
+     *        leaves both at zero, which skips the combined stage.
+     */
+    template <class FluidState>
+    static void splitFromRatios(const FluidState& fluidState,
+                                const Scalar L,
+                                std::array<Scalar, numComponents>& x,
+                                std::array<Scalar, numComponents>& y)
+    {
+        x.fill(0.0);
+        y.fill(0.0);
+        std::array<Scalar, numComponents> xs{};
+        std::array<Scalar, numComponents> ys{};
+        Scalar sumX = 0.0;
+        Scalar sumY = 0.0;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar K = getValue(fluidState.K(compIdx));
+            if (!(K > 0.0 && std::isfinite(K))) {
+                return;
+            }
+            xs[compIdx] = getValue(fluidState.moleFraction(compIdx)) / (L + (1.0 - L) * K);
+            ys[compIdx] = K * xs[compIdx];
+            sumX += xs[compIdx];
+            sumY += ys[compIdx];
+        }
+        if (!(sumX > 0.0 && sumY > 0.0)) {
+            return;
+        }
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            x[compIdx] = xs[compIdx] / sumX;
+            y[compIdx] = ys[compIdx] / sumY;
+        }
     }
 
     /*!
