@@ -1486,54 +1486,128 @@ protected:
             ? newton_jacobian->jacobian
             : compositionJacobian_(fluid_state_scalar, eosRegionIdx);
 
-        // DUNE 2.6 cannot solve directly with a matrix right-hand side, so form
-        // the inverse explicitly before multiplying the state Jacobian.
-        // StateJacobian xx;
-        // unknown_jacobian.solve(xx, state_jacobian);
-        unknown_jacobian.invert();
-        state_jacobian.template leftmultiply<UnknownJacobian>(unknown_jacobian);
-        // state_jacobian now stores (dF/du)^-1 dF/ds; the minus sign is
-        // applied while transferring each sensitivity below.
+        // Factorise dF/du once and solve for one right-hand side per
+        // derivative of the caller: du/dθ = -(dF/du)^-1 dF/ds ds/dθ.
+        std::array<int, num_equations> pivots;
+        luFactor_(unknown_jacobian, pivots);
 
-        // Apply du/ds = -(dF/du)^-1 dF/ds, then compose it with the
-        // caller's derivatives of s.
+        // u is ordered as x, y, then L.
+        std::array<InputEval, numComponents> liquid_composition;
+        std::array<InputEval, numComponents> vapour_composition;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            liquid_composition[compIdx]
+                = fluid_state_scalar.moleFraction(FluidSystem::oilPhaseIdx, compIdx);
+            vapour_composition[compIdx]
+                = fluid_state_scalar.moleFraction(FluidSystem::gasPhaseIdx, compIdx);
+        }
+        InputEval liquid_fraction = scalar_liquid_fraction;
+
         const auto& oil_pressure = fluid_state.pressure(FluidSystem::oilPhaseIdx);
         const auto& gas_pressure = fluid_state.pressure(FluidSystem::gasPhaseIdx);
         // at the moment, the temperature is the same for both phases
         // input_temperature is not used for non-thermal case
         [[maybe_unused]] const auto& input_temperature = fluid_state.temperature(0);
-        const auto with_derivatives = [&](const Scalar value, const unsigned unknown_idx) {
-            const auto& sensitivity = state_jacobian[unknown_idx];
-            InputEval result = value;
-            for (unsigned idx = 0; idx < InputEval::numVars; ++idx) {
-                double derivative = sensitivity[oil_pressure_idx] * oil_pressure.derivative(idx)
-                    + sensitivity[gas_pressure_idx] * gas_pressure.derivative(idx);
-                if constexpr (isThermal) {
-                    derivative += sensitivity[temperature_idx] * input_temperature.derivative(idx);
-                }
-                for (unsigned cIdx = 0; cIdx < numComponents; ++cIdx) {
-                    derivative += sensitivity[cIdx + composition_offset] * z[cIdx].derivative(idx);
-                }
-                result.setDerivative(idx, -derivative);
+        for (unsigned idx = 0; idx < InputEval::numVars; ++idx) {
+            // ds/dθ for this derivative of the caller.
+            std::array<Scalar, num_state_variables> state_derivative;
+            state_derivative[oil_pressure_idx] = oil_pressure.derivative(idx);
+            state_derivative[gas_pressure_idx] = gas_pressure.derivative(idx);
+            if constexpr (isThermal) {
+                state_derivative[temperature_idx] = input_temperature.derivative(idx);
             }
-            return result;
-        };
+            for (unsigned cIdx = 0; cIdx < numComponents; ++cIdx) {
+                state_derivative[cIdx + composition_offset] = z[cIdx].derivative(idx);
+            }
+            // The state does not depend on this variable, nor does the split.
+            if (std::all_of(state_derivative.begin(), state_derivative.end(),
+                            [](const Scalar d) { return d == 0.0; })) {
+                continue;
+            }
+            Dune::FieldVector<Scalar, num_equations> sensitivity;
+            for (std::size_t eqIdx = 0; eqIdx < num_equations; ++eqIdx) {
+                Scalar rhs = 0.0;
+                for (std::size_t varIdx = 0; varIdx < num_state_variables; ++varIdx) {
+                    rhs -= state_jacobian[eqIdx][varIdx] * state_derivative[varIdx];
+                }
+                sensitivity[eqIdx] = rhs;
+            }
+            luSolve_(unknown_jacobian, pivots, sensitivity);
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                liquid_composition[compIdx].setDerivative(idx, sensitivity[compIdx]);
+                vapour_composition[compIdx].setDerivative(idx,
+                                                          sensitivity[compIdx + numComponents]);
+            }
+            liquid_fraction.setDerivative(idx, sensitivity[2 * numComponents]);
+        }
 
-        // u is ordered as x, y, then L.
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             fluid_state.setMoleFraction(
-                FluidSystem::oilPhaseIdx,
-                compIdx,
-                with_derivatives(fluid_state_scalar.moleFraction(FluidSystem::oilPhaseIdx, compIdx),
-                                 compIdx));
+                FluidSystem::oilPhaseIdx, compIdx, liquid_composition[compIdx]);
             fluid_state.setMoleFraction(
-                FluidSystem::gasPhaseIdx,
-                compIdx,
-                with_derivatives(fluid_state_scalar.moleFraction(FluidSystem::gasPhaseIdx, compIdx),
-                                 compIdx + numComponents));
+                FluidSystem::gasPhaseIdx, compIdx, vapour_composition[compIdx]);
         }
-        fluid_state.setLvalue(with_derivatives(scalar_liquid_fraction, 2 * numComponents));
+        fluid_state.setLvalue(liquid_fraction);
     } //end updateDerivativesTwoPhase
+
+    /*!
+     * \brief LU factorisation with partial pivoting of a small dense matrix,
+     *        in place: the unit lower factor below the diagonal, the upper
+     *        factor on and above it, and the row exchanged with each row.
+     *
+     * \throws Dune::FMatrixError where a pivot column is zero, as
+     *         Dune::FieldMatrix::invert() does.
+     */
+    template <int n>
+    static void luFactor_(Dune::FieldMatrix<Scalar, n, n>& matrix,
+                          std::array<int, static_cast<std::size_t>(n)>& pivots)
+    {
+        for (int col = 0; col < n; ++col) {
+            int pivot = col;
+            Scalar largest = std::abs(matrix[col][col]);
+            for (int row = col + 1; row < n; ++row) {
+                if (std::abs(matrix[row][col]) > largest) {
+                    largest = std::abs(matrix[row][col]);
+                    pivot = row;
+                }
+            }
+            pivots[col] = pivot;
+            if (pivot != col) {
+                std::swap(matrix[col], matrix[pivot]);
+            }
+            if (!(largest > 0.0)) {
+                DUNE_THROW(Dune::FMatrixError, "matrix is singular");
+            }
+            for (int row = col + 1; row < n; ++row) {
+                const Scalar factor = matrix[row][col] / matrix[col][col];
+                matrix[row][col] = factor;
+                for (int j = col + 1; j < n; ++j) {
+                    matrix[row][j] -= factor * matrix[col][j];
+                }
+            }
+        }
+    }
+
+    //! Solves with a factorisation of luFactor_(), in place.
+    template <int n>
+    static void luSolve_(const Dune::FieldMatrix<Scalar, n, n>& lu,
+                         const std::array<int, static_cast<std::size_t>(n)>& pivots,
+                         Dune::FieldVector<Scalar, n>& rhs)
+    {
+        for (int row = 0; row < n; ++row) {
+            std::swap(rhs[row], rhs[pivots[row]]);
+        }
+        for (int row = 1; row < n; ++row) {
+            for (int col = 0; col < row; ++col) {
+                rhs[row] -= lu[row][col] * rhs[col];
+            }
+        }
+        for (int row = n - 1; row >= 0; --row) {
+            for (int col = row + 1; col < n; ++col) {
+                rhs[row] -= lu[row][col] * rhs[col];
+            }
+            rhs[row] /= lu[row][row];
+        }
+    }
 
     /*!
      * \brief A single-phase result: both phases take the mixture composition,
