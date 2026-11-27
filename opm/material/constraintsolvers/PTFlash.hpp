@@ -112,6 +112,23 @@ public:
                       const unsigned eosRegionIdx,
                       int verbosity = 0)
     {
+        return solveFrom_(fluid_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity,
+                          /*predicted_start=*/false);
+    } //end solve
+
+protected:
+    /*!
+     * \brief solve(), with \p predicted_start for a warm start whose K and L
+     *        are a prediction of the answer, which Newton finishes first.
+     */
+    template <class FluidState>
+    static bool solveFrom_(FluidState& fluid_state,
+                           PTFlashMethod twoPhaseMethod,
+                           Scalar flash_tolerance,
+                           const unsigned eosRegionIdx,
+                           int verbosity,
+                           const bool predicted_start)
+    {
         using ScalarFluidState = CompositionalFluidState<Scalar, FluidSystem>;
         // Solve on a value-only copy; derivatives are reconstructed on the
         // caller's state after the scalar flash has converged.
@@ -131,7 +148,8 @@ public:
         scalar_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
 
         const auto [is_single_phase, newton_jacobian, keeps_trial_ratios]
-            = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
+            = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity,
+                           predicted_start);
 
         // Transfer the converged values before reconstructing their derivatives.
         for (int compIdx=0; compIdx<numComponents; ++compIdx){
@@ -149,7 +167,9 @@ public:
                            newton_jacobian);
 
         return is_single_phase;
-    } //end solve
+    }
+
+public:
 
     /*!
      * \brief solve(), started from the cell's previous answer and its derivatives.
@@ -168,7 +188,8 @@ public:
      * \f$(\partial \mathbf s / \partial \mathbf v)\, \Delta \mathbf v = \Delta \mathbf s\f$
      * for the change of the state \f$\mathbf s\f$ (phase pressures, [temperature,]
      * overall composition). The flash then starts warm from \f$K = y / x\f$ and
-     * \f$L\f$ of that prediction and checks it as any warm start. The
+     * \f$L\f$ of that prediction, by Newton first, and checks it as any
+     * warm start. The
      * prediction is not taken when it leaves the interior or changes a
      * \f$\ln K_i\f$ by more than one; the flash then starts from the
      * previous K and L. A single-phase answer hands on its K and L.
@@ -183,13 +204,15 @@ public:
                       const unsigned eosRegionIdx,
                       int verbosity = 0)
     {
-        if (!predictSplit_(fluid_state, previous)) {
+        const bool predicted = predictSplit_(fluid_state, previous);
+        if (!predicted) {
             for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                 fluid_state.setKvalue(compIdx, previous.K(compIdx));
             }
             fluid_state.setLvalue(previous.L());
         }
-        return solve(fluid_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
+        return solveFrom_(fluid_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity,
+                          predicted);
     }
 
     /*!
@@ -397,7 +420,8 @@ protected:
                                           PTFlashMethod twoPhaseMethod,
                                           const Scalar flash_tolerance,
                                           const unsigned eosRegionIdx,
-                                          const int verbosity)
+                                          const int verbosity,
+                                          const bool predicted_start = false)
     {
         std::optional<NewtonJacobian> newton_jacobian;
         // States without a physical two-phase fraction require stability
@@ -451,7 +475,7 @@ protected:
                     }
                     newton_jacobian = flash_2ph(z_scalar, twoPhaseMethod, K_scalar, L_scalar,
                                                 fluid_state, flash_tolerance, eosRegionIdx,
-                                                verbosity);
+                                                verbosity, predicted_start && is_warm_split);
                     keepHeavierPhaseInOilSlot_(z_scalar,
                                                twoPhaseMethod,
                                                K_scalar,
@@ -1047,7 +1071,8 @@ protected:
                           FluidState& fluid_state_scalar,
                           const Scalar flash_tolerance,
                           const unsigned eosRegionIdx,
-                          int verbosity = 0) -> std::optional<NewtonJacobian> {
+                          int verbosity = 0,
+                          const bool newton_first = false) -> std::optional<NewtonJacobian> {
         if (verbosity >= 1) {
             OpmLog::debug(fmt::format("Solve the phase compositions from K = [{}] and L = {}",
                                       fmt::join(K_scalar, " "),
@@ -1082,6 +1107,26 @@ protected:
             break;
 
         case PTFlashMethod::SsiNewton:
+            // A predicted start is within the square of the state's change
+            // of the answer, where Newton converges in a step or two. If it
+            // does not, substitution starts from the same estimate: Newton
+            // changes K and L only when it converges.
+            if (newton_first && !at_endpoint()) {
+                constexpr unsigned predicted_newton_iterations = 8;
+                try {
+                    newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
+                                                         z_scalar, flash_tolerance, eosRegionIdx,
+                                                         verbosity, predicted_newton_iterations);
+                    converged = true;
+                }
+                catch (const NumericalProblem&) {
+                }
+                catch (const Dune::FMatrixError&) {
+                }
+                if (converged) {
+                    break;
+                }
+            }
             converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
             if (converged && !at_endpoint()) {
                 newton_jacobian = polishSplit_(K_scalar, L_scalar, fluid_state_scalar, z_scalar,
@@ -1468,7 +1513,8 @@ protected:
                                    const ComponentVector& z,
                                    const Scalar tolerance,
                                    const unsigned eosRegionIdx,
-                                   int verbosity) -> NewtonJacobian
+                                   int verbosity,
+                                   const unsigned max_iterations = 1000) -> NewtonJacobian
     {
         constexpr std::size_t num_equations = numMisciblePhases * numMiscibleComponents + 1;
         constexpr std::size_t num_unknowns = numMisciblePhases * numMiscibleComponents + 1;
@@ -1562,7 +1608,6 @@ protected:
         }
         bool converged = false;
         unsigned iteration = 0;
-        constexpr unsigned max_iterations = 1000;
         while (iteration < max_iterations) {
             OPM_FLASH_COUNT(newtonIterations);
             assembleNewton_<CompositionalFluidState<NewtonEval, FluidSystem>,
