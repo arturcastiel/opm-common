@@ -1028,7 +1028,7 @@ protected:
         else if (!exact && (phase == TablePhase::Liquid || phase == TablePhase::Vapour)) {
             OPM_FLASH_COUNT(cacheHits);
             table.note(Outcome::SinglePhase);
-            return singlePhaseFromTable_(fluid_state, z_scalar, eosRegionIdx, verbosity);
+            return singlePhaseFromTable_(fluid_state, z_scalar, phase == TablePhase::Liquid);
         }
         else if (phase == TablePhase::Boundary) {
             ScalarVector K_scalar;
@@ -1072,7 +1072,7 @@ protected:
                 && (L_scalar + spread < 0. || L_scalar - spread > 1.)) {
                 OPM_FLASH_COUNT(cacheHits);
                 table.note(Outcome::BoundarySingle);
-                return singlePhaseFromTable_(fluid_state, z_scalar, eosRegionIdx, verbosity);
+                return singlePhaseFromTable_(fluid_state, z_scalar, L_scalar > 1.);
             }
             table.note(Outcome::BoundaryBand);
             return std::nullopt;
@@ -1081,19 +1081,25 @@ protected:
         return std::nullopt;
     }
 
-    //! A single-phase answer without a stability test: the feed in both
-    //! phases, Li's label, the incoming ratios kept (as flashScalar_()).
+    /*!
+     * \brief A single-phase answer without a stability test: the feed in
+     *        both phases, the incoming ratios kept (as flashScalar_()).
+     *
+     * The label is the one the flash gave the vertices of the box, which may
+     * come from Li's label or from the side of a negative flash, or the side
+     * of the interpolated negative flash in a boundary box: Li's label at the
+     * state differs from the flash's own where the flash labels by the side.
+     */
     template <typename FluidState, class ComponentVector>
     static ScalarFlashResult singlePhaseFromTable_(FluidState& fluid_state,
                                                    const ComponentVector& z_scalar,
-                                                   const unsigned eosRegionIdx,
-                                                   const int verbosity)
+                                                   const bool liquid)
     {
         for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
             fluid_state.setMoleFraction(gasPhaseIdx, compIdx, z_scalar[compIdx]);
             fluid_state.setMoleFraction(oilPhaseIdx, compIdx, z_scalar[compIdx]);
         }
-        fluid_state.setLvalue(li_single_phase_label_(fluid_state, z_scalar, eosRegionIdx, verbosity));
+        fluid_state.setLvalue(liquid ? 1.0 : 0.0);
         return ScalarFlashResult{true, std::nullopt};
     }
 
