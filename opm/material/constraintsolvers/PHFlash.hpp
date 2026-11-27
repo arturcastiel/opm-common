@@ -345,36 +345,49 @@ struct PHFlash {
 
         // Stage 1: a phase split carried by the incoming state is solved for
         // together with the temperature, without an isothermal flash; one
-        // flash at the solution verifies it. Where that flash does not
+        // flash at the solution verifies it. A two-phase solution passes its
+        // split on to that flash (see WarmStart). Where that flash does not
         // confirm it, the stage runs once more, from the state that flash left.
         if constexpr (builtInProvider) {
             if (cfg.newtonStart && cfg.model == EnthalpyModel::eos_departure) {
                 Scalar from = start;
                 for (int attempt = 0; attempt < 2; ++attempt) {
-                    const auto temperature = fromIncomingSplit(fluidState, from, hSpec, tLo, tHi,
-                                                               cfg, ptTolerance, eosRegionIdx,
-                                                               verbosity);
-                    if (!temperature) {
+                    const auto solution = fromIncomingSplit(fluidState, from, hSpec, tLo, tHi,
+                                                            cfg, ptTolerance, eosRegionIdx,
+                                                            verbosity);
+                    if (!solution) {
                         break;
                     }
-                    const auto residual = residualAt(*temperature);
+                    const Scalar temperature = solution->temperature;
+                    const bool twoPhase = solution->liquidFraction > 0.0
+                                          && solution->liquidFraction < 1.0;
+                    if (twoPhase) {
+                        warmStart.storeSplit(solution->ratios, solution->liquidFraction,
+                                             temperature);
+                    }
+                    using ValueType = typename FluidState::ValueType;
+                    const auto residual = twoPhase
+                        ? flashedResidual(fluidState, ValueType(temperature), hSpec, cfg,
+                                          warmStart, twoPhaseMethod, ptTolerance, eosRegionIdx,
+                                          verbosity, SplitReuse::tested)
+                        : residualAt(temperature);
                     if (withinTolerance(residual)) {
                         if (verbosity >= 1) {
                             OpmLog::debug(fmt::format("PHFlash: solved from the incoming phase "
                                                       "split at {} K",
-                                                      *temperature));
+                                                      temperature));
                         }
                         return true;
                     }
                     if (verbosity >= 1) {
                         OpmLog::debug(fmt::format("PHFlash: the flash at {} K does not confirm "
                                                   "the solution from the incoming phase split",
-                                                  *temperature));
+                                                  temperature));
                     }
                     if (!residual) {
                         break;
                     }
-                    from = *temperature;
+                    from = temperature;
                 }
             }
         }
@@ -485,13 +498,16 @@ private:
         std::optional<Bracket> bracket;
     };
 
-    //! A converged split of the combined Newton stage: its temperature and
+    //! A converged split of the combined Newton stage: its temperature, its
     //! liquid fraction, which lies outside (0, 1) where the mixture is a
-    //! single phase at that temperature (a negative flash).
+    //! single phase at that temperature (a negative flash), and its
+    //! equilibrium ratios y/x. A single-phase solution of stage 1 has
+    //! liquidFraction -1 and no ratios.
     struct SplitSolution
     {
         Scalar temperature;
         Scalar liquidFraction;
+        std::array<Scalar, numComponents> ratios{};
     };
 
     //! Limit on one Newton step [K]. A poor slope, at a kink of H(T) or far
@@ -581,7 +597,10 @@ private:
      * and the flash at its solution, within confirmedSplitWindow of that
      * trial, takes the trial's split on: the trial verified the phase state,
      * and the negative flash labels a mixture that left the two-phase region
-     * in between.
+     * in between. The flash that verifies a two-phase solution of the
+     * combined Newton stage takes that split on in the same way: the
+     * stage solved the flash equations there, from the split of a flashed
+     * state, so the flash checks its enthalpy, not its phase state.
      *
      * Only a two-phase split with strictly positive x and y is cached
      * (single-phase ratios carry no information, and a zero mole fraction
@@ -679,6 +698,22 @@ private:
                 }
                 K[compIdx] = y / x;
             }
+        }
+
+        //! Cache the split (K, L) that the combined Newton stage solved for
+        //! at T, for the flash that verifies it there; it counts as tested
+        //! (rule 1 is relaxed as for a trial that ran its stability test).
+        void storeSplit(const std::array<Scalar, numComponents>& ratios, const Scalar L,
+                        const Scalar T)
+        {
+            valid = std::ranges::all_of(ratios, [](const Scalar k) {
+                return k > 0.0 && std::isfinite(k);
+            });
+            temperature = T;
+            liquidFraction = L;
+            splitReusable = valid;
+            splitTested = valid;
+            K = ratios;
         }
 
         void drop()
@@ -943,19 +978,20 @@ private:
      * temperature. A single-phase state as PTFlash leaves it (L = 0 or 1,
      * x = y summing to one) starts singlePhaseNewton().
      *
-     * \return the temperature, or nothing for another incoming state or where
-     *         the iteration does not converge
+     * \return the temperature, with the split where it is two-phase, or
+     *         nothing for another incoming state or where the iteration does
+     *         not converge
      */
     template <class FluidState>
-    static std::optional<Scalar> fromIncomingSplit(const FluidState& fluidState,
-                                                   const Scalar start,
-                                                   const Scalar hSpec,
-                                                   const Scalar tLo,
-                                                   const Scalar tHi,
-                                                   const Config& cfg,
-                                                   const Scalar ptTolerance,
-                                                   const unsigned eosRegionIdx,
-                                                   const int verbosity)
+    static std::optional<SplitSolution> fromIncomingSplit(const FluidState& fluidState,
+                                                          const Scalar start,
+                                                          const Scalar hSpec,
+                                                          const Scalar tLo,
+                                                          const Scalar tHi,
+                                                          const Config& cfg,
+                                                          const Scalar ptTolerance,
+                                                          const unsigned eosRegionIdx,
+                                                          const int verbosity)
     {
         const Scalar L = getValue(fluidState.L());
         std::array<Scalar, numComponents> x{};
@@ -966,6 +1002,7 @@ private:
         }
 
         std::optional<Scalar> temperature;
+        std::optional<SplitSolution> twoPhase;
         if (L == 0.0 || L == 1.0) {
             // PTFlash leaves both phases of a single-phase state at the
             // overall composition; a state that was not flashed is not used.
@@ -986,6 +1023,7 @@ private:
                                            ptTolerance, eosRegionIdx);
             if (split && split->liquidFraction > 0.0 && split->liquidFraction < 1.0) {
                 temperature = split->temperature;
+                twoPhase = split;
             }
             else if (split) {
                 temperature = singlePhaseNewton(fluidState, split->temperature, hSpec, tLo, tHi,
@@ -997,7 +1035,10 @@ private:
                                       "from {} K did not converge",
                                       start));
         }
-        return temperature;
+        if (twoPhase || !temperature) {
+            return twoPhase;
+        }
+        return SplitSolution{*temperature, -1.0};
     }
 
     /*!
@@ -1189,7 +1230,11 @@ private:
                 }
                 // As in newton(), the last step costs no evaluation and makes
                 // the residual at the solution quadratically small.
-                return SplitSolution{std::clamp(T - step[temperatureIdx], tLo, tHi), L};
+                SplitSolution solution{std::clamp(T - step[temperatureIdx], tLo, tHi), L};
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    solution.ratios[compIdx] = y[compIdx] / x[compIdx];
+                }
+                return solution;
             }
 
             Scalar alpha = 1.0;
