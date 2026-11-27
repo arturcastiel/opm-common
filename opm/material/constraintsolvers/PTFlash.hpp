@@ -1171,10 +1171,15 @@ protected:
                     break;
                 }
             }
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
-            if (converged && !at_endpoint()) {
-                newton_jacobian = polishSplit_(K_scalar, L_scalar, fluid_state_scalar, z_scalar,
-                                               eosRegionIdx);
+            {
+                const auto start_K = K_scalar;
+                converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
+                // Accepted at its first check, the split has not moved from
+                // its start: see polishSplit_().
+                if (converged && !at_endpoint() && K_scalar == start_K) {
+                    newton_jacobian = polishSplit_(K_scalar, L_scalar, fluid_state_scalar,
+                                                   z_scalar, eosRegionIdx);
+                }
             }
             if (!converged && at_endpoint()) {
                 if (verbosity >= 1) {
@@ -1279,12 +1284,11 @@ protected:
      * tolerance. A warm start next to its answer then hands that answer back
      * unchanged while the state moves by less than the tolerance allows: the
      * split does not follow its own derivatives, and the caller's Newton
-     * iteration sees the difference. One Newton step squares the remaining
-     * error. Its Jacobian is the one the derivative pass needs at this split,
-     * so the step costs one linear solve. The derivative pass takes it for the
-     * polished split, which lies one tolerance-sized step away. A step larger
-     * than 1e-5 in a mole fraction or L, one that leaves the interior, or a
-     * singular Jacobian keeps the substitution answer.
+     * iteration sees the difference. One Newton step from such a split squares
+     * the remaining error; the Jacobian at the polished split is the one the
+     * derivative pass takes, so the step costs one more assembly and a linear
+     * solve. A step larger than 1e-5 in a mole fraction or L, one that leaves
+     * the interior, or a singular Jacobian keeps the substitution answer.
      *
      * \return The composition Jacobian, for the derivative pass of the
      *         polished split, or nothing when the substitution answer stands.
@@ -1339,7 +1343,10 @@ protected:
         }
         L = liquid_fraction;
         fluid_state.setLvalue(L);
-        return NewtonJacobian{jacobian, jacobianState_(fluid_state)};
+        // The Jacobian at the polished split, the one the derivative pass
+        // would assemble.
+        return NewtonJacobian{compositionJacobian_(fluid_state, eosRegionIdx),
+                              jacobianState_(fluid_state)};
     }
 
     /*!
@@ -1722,36 +1729,40 @@ protected:
                                         max_iterations));
         }
 
-        // Newton stops at the first residual below the tolerance. The step
-        // that residual gives squares it, so it is taken as well when it is
-        // small and keeps the phases positive, as in polishSplit_(). The
-        // coefficients and the Jacobian stay those of the converged iterate,
-        // one tolerance-sized step away.
+        // Newton stops at the first residual below the tolerance. Converged
+        // at its start, it has not moved with the state (see polishSplit_()):
+        // the step that residual gives squares it, and is taken when it is
+        // small and keeps the phases positive. The coefficients stay those of
+        // the converged iterate, the Jacobian is assembled at the new one.
+        bool stepped_after_convergence = false;
         try {
-            jacobian.solve(newton_step, residual);
-            bool keeps_phases_positive = newton_step.infinity_norm() <= polishStepLimit;
-            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                if (Opm::getValue(z[compIdx]) > 0) {
-                    keeps_phases_positive = keeps_phases_positive
-                        && Opm::getValue(liquid_composition[compIdx]) - newton_step[compIdx] > 0
-                        && Opm::getValue(vapour_composition[compIdx])
-                                - newton_step[compIdx + numComponents]
-                            > 0;
-                }
-            }
-            if (keeps_phases_positive) {
+            if (iteration == 0) {
+                jacobian.solve(newton_step, residual);
+                bool keeps_phases_positive = newton_step.infinity_norm() <= polishStepLimit;
                 for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    liquid_composition[compIdx] -= newton_step[compIdx];
-                    vapour_composition[compIdx] -= newton_step[compIdx + numComponents];
-                    newton_state.setMoleFraction(
-                        FluidSystem::oilPhaseIdx, compIdx, liquid_composition[compIdx]);
-                    newton_state.setMoleFraction(
-                        FluidSystem::gasPhaseIdx, compIdx, vapour_composition[compIdx]);
-                    newton_state.setKvalue(
-                        compIdx, vapour_composition[compIdx] / liquid_composition[compIdx]);
+                    if (Opm::getValue(z[compIdx]) > 0) {
+                        keeps_phases_positive = keeps_phases_positive
+                            && Opm::getValue(liquid_composition[compIdx]) - newton_step[compIdx] > 0
+                            && Opm::getValue(vapour_composition[compIdx])
+                                    - newton_step[compIdx + numComponents]
+                                > 0;
+                    }
                 }
-                liquid_fraction -= newton_step[num_equations - 1];
-                newton_state.setLvalue(liquid_fraction);
+                if (keeps_phases_positive) {
+                    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        liquid_composition[compIdx] -= newton_step[compIdx];
+                        vapour_composition[compIdx] -= newton_step[compIdx + numComponents];
+                        newton_state.setMoleFraction(
+                            FluidSystem::oilPhaseIdx, compIdx, liquid_composition[compIdx]);
+                        newton_state.setMoleFraction(
+                            FluidSystem::gasPhaseIdx, compIdx, vapour_composition[compIdx]);
+                        newton_state.setKvalue(
+                            compIdx, vapour_composition[compIdx] / liquid_composition[compIdx]);
+                    }
+                    liquid_fraction -= newton_step[num_equations - 1];
+                    newton_state.setLvalue(liquid_fraction);
+                    stepped_after_convergence = true;
+                }
             }
         }
         catch (const Dune::FMatrixError&) {
@@ -1791,6 +1802,9 @@ protected:
         }
         L = Opm::getValue(liquid_fraction);
         fluid_state.setLvalue(L);
+        if (stepped_after_convergence) {
+            return {compositionJacobian_(fluid_state, eosRegionIdx), jacobianState_(fluid_state)};
+        }
         return {jacobian, jacobianState_(fluid_state)};
     }
 

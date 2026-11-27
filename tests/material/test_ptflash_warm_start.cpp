@@ -238,24 +238,39 @@ BOOST_AUTO_TEST_CASE(ColdStartFindsTheSplitBelowTheClamp, *boost::unit_test::exp
 }
 
 // Successive substitution stops just below the tolerance. A warm start next
-// to its answer then returned that answer unchanged although the state had
-// moved: the answer did not follow its own derivatives, which costs the
-// caller's Newton iteration its quadratic convergence.
+// to its answer, whose first check passes, then returned that answer
+// unchanged although the state had moved: the answer did not follow its own
+// derivatives, which costs the caller's Newton iteration its quadratic
+// convergence.
 BOOST_AUTO_TEST_CASE(WarmStartNextToItsAnswerFollowsItsDerivatives)
 {
     constexpr Scalar pressure = 60.e5;
     constexpr Scalar temperature = 300.0;
-    auto previous = makeColdState(pressure, temperature);
-    BOOST_REQUIRE(!PtFlash::solve(previous, PTFlashMethod::SsiNewton, flashTolerance, 0));
-    std::array<Scalar, numComponents> K;
-    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-        K[compIdx] = Opm::getValue(previous.K(compIdx));
+    const auto ratios = [](const FluidState& fs) {
+        std::array<Scalar, numComponents> K;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            K[compIdx] = Opm::getValue(fs.K(compIdx));
+        }
+        return K;
+    };
+    auto cold = makeColdState(pressure, temperature);
+    BOOST_REQUIRE(!PtFlash::solve(cold, PTFlashMethod::SsiNewton, flashTolerance, 0));
+    // Two more iterations of a cell whose state has not changed: the second
+    // passes its first check.
+    auto previous = cold;
+    for (int iteration = 0; iteration < 2; ++iteration) {
+        auto again = makeState(pressure, temperature, ratios(previous),
+                               Opm::getValue(previous.L()));
+        BOOST_REQUIRE(!PtFlash::solve(again, PTFlashMethod::SsiNewton, flashTolerance, 0));
+        previous = again;
     }
-    for (const Scalar relativeChange : {1e-8, 1e-7}) {
+    // Changes small enough for the first check to pass again.
+    for (const Scalar relativeChange : {1e-10, 1e-9}) {
         BOOST_TEST_CONTEXT("relative pressure change " << relativeChange)
         {
             const Scalar dp = pressure * relativeChange;
-            auto next = makeState(pressure + dp, temperature, K, Opm::getValue(previous.L()));
+            auto next = makeState(pressure + dp, temperature, ratios(previous),
+                                  Opm::getValue(previous.L()));
             BOOST_REQUIRE(!PtFlash::solve(next, PTFlashMethod::SsiNewton, flashTolerance, 0));
             const Scalar predicted = previous.L().derivative(0) * dp;
             const Scalar change = Opm::getValue(next.L()) - Opm::getValue(previous.L());
