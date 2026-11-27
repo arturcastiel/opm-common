@@ -130,6 +130,9 @@ class PTFlash
     // iteration limit. Converging Newton halves the residual every step.
     static constexpr unsigned newtonMaxStepsWithoutProgress = 10;
     static constexpr Scalar newtonProgressFactor = 0.5;
+    // Plain substitution steps of the two-phase split between two
+    // extrapolations, see successiveSubstitutionComposition_().
+    static constexpr int substitutionAccelerationInterval = 5;
 
 public:
     /*!
@@ -1982,7 +1985,8 @@ protected:
                             "Newton did not finish the composition update ({}); "
                             "switching back to successive substitution.", error.what()));
                     }
-                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity, stage_cache);
+                    converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity, stage_cache,
+                                                                   /*extrapolate=*/true);
                 };
                 try {
                     newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
@@ -3029,6 +3033,35 @@ protected:
     } //end updateDerivativesSinglePhase
 
     /*!
+     * \brief The Gibbs energy of a two-phase split, per mole of feed and
+     *        divided by RT, up to a constant,
+     *
+     * \f[ L \sum_i x_i \ln(x_i \varphi_i^{L})
+     *     + (1 - L) \sum_i y_i \ln(y_i \varphi_i^{V}), \f]
+     *
+     * from the compositions and fugacity coefficients in the fluid state.
+     * Absent components do not contribute.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static typename ComponentVector::field_type
+    splitGibbsEnergy_(const FlashFluidState& fluid_state,
+                      const typename ComponentVector::field_type& L,
+                      const ComponentVector& z)
+    {
+        typename ComponentVector::field_type gibbs = 0.;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!(Opm::getValue(z[compIdx]) > 0.)) {
+                continue;
+            }
+            const auto x = fluid_state.moleFraction(oilPhaseIdx, compIdx);
+            const auto y = fluid_state.moleFraction(gasPhaseIdx, compIdx);
+            gibbs += L * x * log(x * fluid_state.fugacityCoefficient(oilPhaseIdx, compIdx))
+                + (1. - L) * y * log(y * fluid_state.fugacityCoefficient(gasPhaseIdx, compIdx));
+        }
+        return gibbs;
+    }
+
+    /*!
      * \brief Successive substitution for the two-phase compositions.
      *
      * Each step recomputes the compositions from the current ratios, then
@@ -3045,6 +3078,18 @@ protected:
      * \f$K_i = \phi_i^L p^L / (\phi_i^V p^V)\f$ directly and require the
      * relative K update to converge. An intermediate endpoint is not a
      * single-phase result: subsequent updates can recover an interior split.
+     *
+     * Near a critical point, where the two phases become alike, the steps in
+     * \f$\ln K\f$ shrink by a factor that tends to one, and plain
+     * substitution needs thousands of steps. With \p extrapolate, every
+     * substitutionAccelerationInterval plain steps of an interior split the
+     * remaining steps are summed from the two dominant eigenvalues of the
+     * last three (general dominant eigenvalue method,
+     * extrapolateSubstitution_()), which extrapolates \f$\ln K\f$.
+     * Substitution never increases the Gibbs energy of the split, see
+     * splitGibbsEnergy_(); the extrapolated ratios are kept only if they
+     * lower it, otherwise the iteration continues from the plain step. The
+     * limit is then 1000 steps.
      */
     template <class FlashFluidState, class ComponentVector>
     static bool successiveSubstitutionComposition_(ComponentVector& K,
@@ -3055,10 +3100,13 @@ protected:
                                                    const Scalar flash_tolerance,
                                                    const unsigned eosRegionIdx,
                                                    const int verbosity,
-                                                   StageCache<FlashFluidState>* stage_cache = nullptr)
+                                                   StageCache<FlashFluidState>* stage_cache = nullptr,
+                                                   const bool extrapolate = false)
     {
-        // Limit conditioning passes before Newton; standalone substitution runs longer.
-        const int max_iterations = run_newton_afterwards ? 5 : 100;
+        // Limit conditioning passes before Newton; standalone substitution runs
+        // longer. With the extrapolation, the limit only stops a split that
+        // does not converge.
+        const int max_iterations = run_newton_afterwards ? 5 : (extrapolate ? 1000 : 100);
 
         // Print initial guess
         if (verbosity >= 1) {
@@ -3094,6 +3142,16 @@ protected:
             own_param_cache.emplace(eosRegionIdx);
         }
         ParamCache& paramCache = stage_cache ? *stage_cache : *own_param_cache;
+        // The last three plain steps in ln K, newest first, and the plain
+        // point to return to when an extrapolation does not lower the Gibbs
+        // energy.
+        using FieldType = typename ComponentVector::field_type;
+        std::array<ComponentVector, 3> steps{};
+        int plain_steps = 0;
+        bool extrapolated = false;
+        ComponentVector plain_K = K;
+        FieldType plain_L = L;
+        FieldType gibbs_before = 0.;
         for (int iteration = 0; iteration < max_iterations; ++iteration) {
             OPM_FLASH_COUNT(ssiIterations);
             // Compute (normalized) liquid and vapor mole fractions
@@ -3148,6 +3206,21 @@ protected:
                                           precision));
             }
 
+            const bool split_is_interior = L > 0 && L < 1;
+            const FieldType gibbs = extrapolate && split_is_interior
+                ? splitGibbsEnergy_(fluid_state, L, z)
+                : FieldType{0.};
+            if (extrapolated) {
+                extrapolated = false;
+                if (!(split_is_interior && gibbs < gibbs_before)) {
+                    // Continue from the plain step instead.
+                    K = plain_K;
+                    L = plain_L;
+                    plain_steps = 0;
+                    continue;
+                }
+            }
+
             // Check convergence
             if (substitution_residual.two_norm() < flash_tolerance) {
                 // Print info
@@ -3187,7 +3260,35 @@ protected:
                                             error.what());
                     break;
                 }
+                if (extrapolate) {
+                    ComponentVector step(0.);
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        step[compIdx] = log(fugacity_ratio[compIdx]);
+                    }
+                    steps = {step, steps[0], steps[1]};
+                    plain_steps = split_is_interior ? plain_steps + 1 : 0;
+                }
                 K = next_K;
+                ComponentVector extrapolation;
+                if (extrapolate && split_is_interior
+                    && plain_steps >= substitutionAccelerationInterval
+                    && extrapolateSubstitution_(steps, extrapolation)) {
+                    plain_K = K;
+                    plain_L = L;
+                    gibbs_before = gibbs;
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        K[compIdx] *= exp(extrapolation[compIdx]);
+                    }
+                    try {
+                        L = RachfordRice::solve(K, z, 0);
+                        extrapolated = true;
+                    }
+                    catch (const NumericalProblem&) {
+                        K = plain_K;
+                        L = plain_L;
+                    }
+                    plain_steps = 0;
+                }
             }
         }
         // did not get converged. check whether we will do more newton later afterward
