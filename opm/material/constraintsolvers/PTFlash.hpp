@@ -92,6 +92,11 @@ class PTFlash
     // trivial solution with all equilibrium ratios at one.
     static constexpr Scalar substitutionTolerance = 1e-10;
     static constexpr Scalar trivialSolutionTolerance = 1e-5;
+    // Plain substitution steps of a stability trial between two
+    // extrapolations, and the largest change of a ln K that one extrapolation
+    // may make, see checkStability_().
+    static constexpr int stabilityAccelerationInterval = 5;
+    static constexpr Scalar maxStabilityExtrapolation = 1.0;
 
 public:
     /*!
@@ -739,6 +744,28 @@ protected:
      * composition is \f$-\ln S\f$, so a trial that ends with \f$S > 1\f$
      * establishes that the mixture is unstable.
      *
+     * Both trials iterate \f$\ln W_i \leftarrow d_i - \ln\varphi_i(\mathbf W / S)\f$
+     * with \f$d_i = \ln z_i + \ln\varphi_i(\mathbf z)\f$, a descent method for
+     * the modified tangent-plane distance
+     *
+     * \f[ tm(\mathbf W) = 1 + \sum_i W_i \big(\ln W_i + \ln\varphi_i - d_i - 1\big)
+     *                   = 1 - S \mp \sum_i W_i \ln R_i \f]
+     *
+     * (upper sign vapour), whose stationary points are those of the trial
+     * (Michelsen, Fluid Phase Equilib. 9 (1982) 1-19). Near a critical point
+     * or the stability limit the steps in \f$\ln K\f$ shrink by a factor close
+     * to one and plain substitution takes hundreds of steps. Every
+     * stabilityAccelerationInterval plain steps the remaining steps are
+     * therefore summed from the last three, see extrapolateSubstitution_(),
+     * and the extrapolated ratios are kept only if they lower \f$tm\f$ below
+     * its value at the last evaluated ratios; otherwise the iteration
+     * continues from the plain step. An extrapolation is shortened to change
+     * no \f$\ln K_i\f$ by more than maxStabilityExtrapolation: where a fugacity
+     * coefficient is clamped the identity above no longer holds, and a far
+     * extrapolation could then lower \f$tm\f$ without approaching a
+     * stationary point. The stationary points, the convergence and
+     * trivial-solution tests are those of plain substitution.
+     *
      * \param fluid_state The mixture at the pressure and temperature of the flash.
      * \param[out] isTrivial Whether the trial collapsed onto the mixture.
      * \param[in,out] K Starting ratios in, the trial's converged ratios out.
@@ -835,6 +862,15 @@ protected:
             OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}", "Iteration", "K-Norm", "R-Norm"));
         }
 
+        // The last three plain steps in ln K, newest first, and the plain
+        // point to return to when an extrapolation does not lower tm.
+        using FieldType = typename ComponentVector::field_type;
+        std::array<ComponentVector, 3> steps{};
+        int plain_steps = 0;
+        bool extrapolated = false;
+        ComponentVector plain_K = K;
+        FieldType tm_before = 0.;
+
         // Grow the trial phase out of the mixture and find a stationary point
         // of the tangent-plane-distance function.
         constexpr int max_iterations = 20000;
@@ -882,6 +918,27 @@ protected:
                     : trial_fugacity / reference_fugacity * trial_sum;
             }
 
+            // The plain steps in ln K and the modified tangent-plane distance.
+            ComponentVector step(0.);
+            FieldType tm = 1. - trial_sum;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (!(Opm::getValue(z[compIdx]) > 0.)) {
+                    continue;
+                }
+                step[compIdx] = log(substitution_factor[compIdx]);
+                const FieldType mole_number = trial_sum * trial_composition[compIdx];
+                tm += is_vapour_trial ? -mole_number * step[compIdx] : mole_number * step[compIdx];
+            }
+            if (extrapolated) {
+                extrapolated = false;
+                if (!(tm < tm_before) || !std::isfinite(Opm::getValue(tm))) {
+                    // Continue from the plain step instead.
+                    K = plain_K;
+                    plain_steps = 0;
+                    continue;
+                }
+            }
+
             for (int compIdx=0; compIdx<numComponents; ++compIdx){
                 K[compIdx] *= substitution_factor[compIdx];
             }
@@ -904,11 +961,86 @@ protected:
             if (isTrivial || substitution_residual < substitutionTolerance) {
                 return;
             }
-            //todo: make sure that no mole fraction is smaller than 1e-8 ?
-            //todo: take care of water!
+
+            steps = {step, steps[0], steps[1]};
+            ++plain_steps;
+            ComponentVector extrapolation;
+            if (plain_steps >= stabilityAccelerationInterval
+                && extrapolateSubstitution_(steps, extrapolation)) {
+                plain_K = K;
+                tm_before = tm;
+                const FieldType largest = extrapolation.infinity_norm();
+                const FieldType shortening = largest > maxStabilityExtrapolation
+                    ? maxStabilityExtrapolation / largest : FieldType{1.};
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    K[compIdx] *= exp(shortening * extrapolation[compIdx]);
+                }
+                extrapolated = true;
+                plain_steps = 0;
+            }
         }
         OPM_THROW_NOLOG(NumericalProblem, " Stability test did not converge");
     }//end checkStability
+
+    /*!
+     * \brief The sum of the steps that successive substitution has still to
+     *        take, from its last three steps (newest first).
+     *
+     * Near convergence the steps follow the linear recurrence of the two
+     * dominant eigenvalues of the iteration,
+     * \f$ s_{n+1} + b_1 s_n + b_2 s_{n-1} = 0 \f$, with \f$b_1, b_2\f$ fitted
+     * to the last three steps by least squares. Summing the recurrence gives
+     *
+     * \f[ \sum_{m \ge 1} s_{n+m}
+     *     = -\frac{(b_1 + b_2)\, s_n + b_2\, s_{n-1}}{1 + b_1 + b_2}. \f]
+     *
+     * Where the two older steps are parallel, one eigenvalue
+     * \f$\lambda = s_n \cdot s_n / s_{n-1} \cdot s_n\f$ is used:
+     * \f$ \lambda s_n / (1 - \lambda) \f$ (Crowe and Nishio, AIChE J. 21
+     * (1975) 528, the general dominant eigenvalue method).
+     *
+     * \return false where neither gives a finite sum of a contracting
+     *         iteration
+     */
+    template <class ComponentVector>
+    static bool extrapolateSubstitution_(const std::array<ComponentVector, 3>& steps,
+                                         ComponentVector& extrapolation)
+    {
+        using FieldType = typename ComponentVector::field_type;
+        const auto& [newest, middle, oldest] = steps;
+        const FieldType mm = middle * middle;
+        const FieldType mo = middle * oldest;
+        const FieldType oo = oldest * oldest;
+        const FieldType determinant = mm * oo - mo * mo;
+        bool found = false;
+        if (determinant > 1e-10 * mm * oo) {
+            const FieldType b1 = (-(middle * newest) * oo + mo * (oldest * newest)) / determinant;
+            const FieldType b2 = (-mm * (oldest * newest) + mo * (middle * newest)) / determinant;
+            const FieldType denominator = 1. + b1 + b2;
+            if (denominator > 1e-12) {
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    extrapolation[compIdx]
+                        = -((b1 + b2) * newest[compIdx] + b2 * middle[compIdx]) / denominator;
+                }
+                found = true;
+            }
+        }
+        if (!found) {
+            const FieldType eigenvalue = (newest * newest) / (middle * newest);
+            if (!(eigenvalue > 0. && eigenvalue < 1.)) {
+                return false;
+            }
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                extrapolation[compIdx] = newest[compIdx] * eigenvalue / (1. - eigenvalue);
+            }
+        }
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!std::isfinite(Opm::getValue(extrapolation[compIdx]))) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     /*!
      * \brief The phase compositions from the equilibrium ratios and the
