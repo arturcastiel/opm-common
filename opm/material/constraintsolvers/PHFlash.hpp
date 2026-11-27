@@ -332,6 +332,16 @@ struct PHFlash {
             return residual && std::abs(*residual) <= cfg.enthalpyTolerance;
         };
         auto acceptAt = [&](const Scalar T) { return withinTolerance(residualAt(T)); };
+        // The flash at the solution of the Newton stage on T takes the split
+        // of the trial it converged on, when that trial ran its stability
+        // test and lies within confirmedSplitWindow (see WarmStart).
+        auto acceptNewtonSolution = [&](const Scalar T) {
+            using ValueType = typename FluidState::ValueType;
+            return withinTolerance(flashedResidual(fluidState, ValueType(T), hSpec, cfg,
+                                                   warmStart, twoPhaseMethod, ptTolerance,
+                                                   eosRegionIdx, verbosity,
+                                                   SplitReuse::tested));
+        };
 
         // Stage 1: a phase split carried by the incoming state is solved for
         // together with the temperature, without an isothermal flash; one
@@ -398,7 +408,8 @@ struct PHFlash {
                     const auto r = flashedResidual(searchState, SearchEval::createVariable(T, 0),
                                                    hSpec, cfg, warmStart, twoPhaseMethod,
                                                    ptTolerance, eosRegionIdx, verbosity,
-                                                   reuseSplit);
+                                                   reuseSplit ? SplitReuse::nearby
+                                                              : SplitReuse::none);
                     if (!r) {
                         return std::nullopt;
                     }
@@ -408,7 +419,7 @@ struct PHFlash {
                 };
 
                 const auto outcome = newton(evaluateWithSlope, start, tLo, tHi, cfg);
-                if (outcome.temperature && acceptAt(*outcome.temperature)) {
+                if (outcome.temperature && acceptNewtonSolution(*outcome.temperature)) {
                     return true;
                 }
                 bracket = outcome.bracket;
@@ -496,6 +507,18 @@ private:
     //! stability test (rule 1).
     static constexpr Scalar splitReuseStep = 0.1;
 
+    //! Distance [K] within which the flash at the solution of the Newton
+    //! stage on T takes the split of a trial that ran its stability test.
+    static constexpr Scalar confirmedSplitWindow = 1e-3;
+
+    //! Which cached split a flash takes on with its L (see WarmStart).
+    enum class SplitReuse
+    {
+        none,   //!< K only (rule 1)
+        nearby, //!< a split within splitWindow
+        tested  //!< a split within confirmedSplitWindow whose flash ran its stability test
+    };
+
     //! Distance [K] from T of the two states whose enthalpies give dr/dT:
     //! small against the curvature of H(T), large against its round-off. An
     //! error in the slope changes the Newton step, not the solution, which
@@ -554,7 +577,11 @@ private:
      * flash goes on to the negative flash, which labels a mixture that has
      * left the two-phase region as one phase, and PTFlash retests the
      * stability of a split that collapses onto coincident phases. The
-     * Newton stage converges only on a trial that ran its stability test.
+     * Newton stage converges only on a trial that ran its stability test,
+     * and the flash at its solution, within confirmedSplitWindow of that
+     * trial, takes the trial's split on: the trial verified the phase state,
+     * and the negative flash labels a mixture that left the two-phase region
+     * in between.
      *
      * Only a two-phase split with strictly positive x and y is cached
      * (single-phase ratios carry no information, and a zero mole fraction
@@ -568,10 +595,11 @@ private:
         {}
 
         //! Seed a flash at T from the cached ratios; false if they do not
-        //! apply. With reuseSplit, a converged split within splitWindow also
-        //! passes its L, so that the flash skips its stability test.
+        //! apply. A converged split that reuse admits also passes its L, so
+        //! that the flash skips its stability test.
         template <class FluidState>
-        bool seed(FluidState& fluidState, const Scalar T, const bool reuseSplit = false)
+        bool seed(FluidState& fluidState, const Scalar T,
+                  const SplitReuse reuse = SplitReuse::none)
         {
             using ValueType = typename FluidState::ValueType;
 
@@ -582,7 +610,11 @@ private:
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 fluidState.setKvalue(compIdx, ValueType(K[compIdx]));
             }
-            if (reuseSplit && splitReusable && std::abs(T - temperature) <= splitWindow) {
+            const bool reuseSplit = splitReusable
+                && ((reuse == SplitReuse::nearby && std::abs(T - temperature) <= splitWindow)
+                    || (reuse == SplitReuse::tested && splitTested
+                        && std::abs(T - temperature) <= confirmedSplitWindow));
+            if (reuseSplit) {
                 OPM_FLASH_COUNT(cacheHits);
                 fluidState.setLvalue(ValueType(liquidFraction));
                 passedSplit = true;
@@ -635,6 +667,7 @@ private:
             temperature = T;
             liquidFraction = L;
             splitReusable = true;
+            splitTested = tested;
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 const Scalar x = getValue(
                     fluidState.moleFraction(FluidSystem::oilPhaseIdx, compIdx));
@@ -660,6 +693,7 @@ private:
         Scalar temperature = 0.0;
         Scalar liquidFraction = -1.0;
         bool splitReusable = false;
+        bool splitTested = false;
         bool passedSplit = false;
         bool lastTested = true;
     };
@@ -670,7 +704,7 @@ private:
      *
      * A warm-started flash that fails drops the seed and retries cold. The
      * derivatives that temperature carries are propagated by the flash.
-     * reuseSplit passes a cached split on with its L (see WarmStart).
+     * reuse selects the cached split passed on with its L (see WarmStart).
      *
      * \return r(T), or nothing where the isothermal flash or the enthalpy
      *         throws std::runtime_error or Dune::FMatrixError, or where r is
@@ -686,7 +720,7 @@ private:
                                                  const Scalar ptTolerance,
                                                  const unsigned eosRegionIdx,
                                                  const int verbosity,
-                                                 const bool reuseSplit = false)
+                                                 const SplitReuse reuse = SplitReuse::none)
     {
         using Flash = PTFlash<Scalar, FluidSystem, true>;
         using ValueType = typename FluidState::ValueType;
@@ -697,7 +731,7 @@ private:
 
         bool solved = false;
         bool tested = true;
-        if (warmStart.seed(fluidState, T, reuseSplit)) {
+        if (warmStart.seed(fluidState, T, reuse)) {
             tested = !warmStart.passedSplitOn();
             try {
                 Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
