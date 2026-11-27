@@ -38,6 +38,7 @@
 #define BOOST_TEST_MODULE PTFlashKernel
 #include <boost/test/unit_test.hpp>
 
+#include <opm/common/Exceptions.hpp>
 #include <opm/material/constraintsolvers/PTFlash.hpp>
 #include <opm/material/constraintsolvers/PTFlashKernel.hpp>
 #include <opm/material/constraintsolvers/PTFlashKernelHost.hpp>
@@ -519,4 +520,128 @@ BOOST_AUTO_TEST_CASE(StagesGiveTheFlash)
         }
     }
     BOOST_CHECK_GT(staged, 300);
+}
+
+namespace {
+
+//! PTFlash::solve() and the kernel's Solver::solve() on the same state with
+//! p and z_0 .. z_{N-2} as variables; returns whether both split it.
+template <class FluidSystem>
+bool checkSolver(double p, double T, const std::array<double, FluidSystem::numComponents>& z)
+{
+    constexpr int N = FluidSystem::numComponents;
+    using Eval = Opm::DenseAd::Evaluation<double, N>;
+    using State = Opm::CompositionalFluidState<Eval, FluidSystem>;
+    const auto make = [&]() {
+        State fs;
+        const Eval pe = Eval::createVariable(p, 0);
+        for (unsigned ph = 0; ph < FluidSystem::numPhases; ++ph) {
+            fs.setPressure(ph, pe);
+        }
+        fs.setTemperature(Eval(T));
+        Eval last = 1.0;
+        for (int c = 0; c < N - 1; ++c) {
+            const Eval zc = Eval::createVariable(z[c], c + 1);
+            fs.setMoleFraction(c, zc);
+            last -= zc;
+        }
+        fs.setMoleFraction(N - 1, last);
+        for (int c = 0; c < N; ++c) {
+            fs.setKvalue(c, fs.wilsonK_(c, eosRegion));
+        }
+        fs.setLvalue(-1.0);
+        return fs;
+    };
+    State reference = make();
+    State kernel = make();
+    bool referenceOk = true;
+    bool kernelOk = true;
+    bool referenceSingle = false;
+    bool kernelSingle = false;
+    try {
+        referenceSingle
+            = Opm::PTFlash<double, FluidSystem>::solve(reference, Opm::PTFlashMethod::SsiNewton, 1e-8, eosRegion, 0);
+    }
+    catch (const std::exception&) {
+        referenceOk = false;
+    }
+    try {
+        kernelSingle = K::Solver<double, FluidSystem>::solve(kernel, Opm::PTFlashMethod::SsiNewton, 1e-8, eosRegion);
+    }
+    catch (const Opm::NumericalProblem&) {
+        kernelOk = false;
+    }
+    BOOST_TEST_CONTEXT("solver at p = " << p << " Pa, T = " << T << " K")
+    {
+        if (referenceOk) {
+            BOOST_CHECK(kernelOk);
+        }
+        if (!referenceOk || !kernelOk) {
+            return false;
+        }
+        BOOST_CHECK_EQUAL(kernelSingle, referenceSingle);
+        if (kernelSingle != referenceSingle) {
+            return false;
+        }
+        const auto close = [](const Eval& a, const Eval& b, double value_tolerance) {
+            bool ok = std::abs(a.value() - b.value()) <= value_tolerance;
+            for (int k = 0; k < N; ++k) {
+                ok = ok && std::abs(a.derivative(k) - b.derivative(k))
+                        <= derivativeTolerance * std::max(1.0, std::abs(b.derivative(k)));
+            }
+            return ok;
+        };
+        BOOST_CHECK(close(kernel.L(), reference.L(), kernelSingle ? 0.0 : tolerance));
+        for (int c = 0; c < N; ++c) {
+            BOOST_CHECK(close(kernel.moleFraction(FluidSystem::oilPhaseIdx, c),
+                              reference.moleFraction(FluidSystem::oilPhaseIdx, c), tolerance));
+            BOOST_CHECK(close(kernel.moleFraction(FluidSystem::gasPhaseIdx, c),
+                              reference.moleFraction(FluidSystem::gasPhaseIdx, c), tolerance));
+            if (!kernelSingle) {
+                BOOST_CHECK_SMALL(Opm::getValue(kernel.K(c)) - Opm::getValue(reference.K(c)),
+                                  tolerance * std::max(1.0, Opm::getValue(reference.K(c))));
+            }
+        }
+    }
+    return !kernelSingle;
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(SolverAsPTFlash)
+{
+    int two_phase = 0;
+    using F2 = Opm::FlashTest::F2FluidSystem<double>;
+    for (const double p : {5e5, 10e5, 30e5, 60e5}) {
+        for (const double T : {250., 300., 350.}) {
+            two_phase += checkSolver<F2>(p, T, Opm::FlashTest::f2Z);
+        }
+    }
+    for (const auto& [ip, it] : std::vector<std::array<int, 2>>{{0, 0}, {100, 500}, {500, 500}, {214, 854}}) {
+        two_phase += checkSolver<Spe5>(spe5P(ip), spe5T(it), spe5Z);
+    }
+    BOOST_CHECK_GT(two_phase, 3);
+
+    // A state the kernel does not solve is a NumericalProblem, as in PTFlash.
+    using Eval = Opm::DenseAd::Evaluation<double, 6>;
+    Opm::CompositionalFluidState<Eval, Spe5> fs;
+    const auto setState = [&fs](double p, double T) {
+        for (unsigned ph = 0; ph < Spe5::numPhases; ++ph) {
+            fs.setPressure(ph, Eval::createVariable(p, 0));
+        }
+        fs.setTemperature(Eval(T));
+        for (int c = 0; c < 6; ++c) {
+            fs.setMoleFraction(c, Eval(spe5Z[c]));
+            fs.setKvalue(c, fs.wilsonK_(c, eosRegion));
+        }
+        fs.setLvalue(-1.0);
+    };
+    setState(spe5P(205), spe5T(858));
+    BOOST_CHECK_THROW((K::Solver<double, Spe5>::solve(fs, Opm::PTFlashMethod::SsiNewton, 1e-8, eosRegion)),
+                      Opm::NumericalProblem);
+    // A temperature with derivatives is outside the kernel's derivative pass.
+    setState(spe5P(100), spe5T(500));
+    fs.setTemperature(Eval::createVariable(spe5T(500), 1));
+    BOOST_CHECK_THROW((K::Solver<double, Spe5>::solve(fs, Opm::PTFlashMethod::SsiNewton, 1e-8, eosRegion)),
+                      std::invalid_argument);
 }

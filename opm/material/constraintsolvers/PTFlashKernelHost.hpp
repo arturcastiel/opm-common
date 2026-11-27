@@ -19,8 +19,9 @@
 /*!
  * \file
  * \brief The host side of PTFlashKernel.hpp: the kernel's parameter struct
- *        from a reservoir EOS region of a fluid system, and the
- *        PTFlashMethod and EOS type in the kernel's terms.
+ *        from a reservoir EOS region of a fluid system, the PTFlashMethod
+ *        and EOS type in the kernel's terms, and Solver, a class with
+ *        PTFlash::solve()'s interface on the kernel.
  */
 #ifndef OPM_PTFLASH_KERNEL_HOST_HPP
 #define OPM_PTFLASH_KERNEL_HOST_HPP
@@ -28,9 +29,13 @@
 #include <opm/material/constraintsolvers/PTFlashKernel.hpp>
 #include <opm/material/constraintsolvers/PTFlashMethod.hpp>
 
+#include <opm/common/Exceptions.hpp>
 #include <opm/input/eclipse/EclipseState/Compositional/CompositionalConfig.hpp>
+#include <opm/material/common/MathToolbox.hpp>
 
 #include <stdexcept>
+#include <string>
+#include <type_traits>
 
 namespace Opm::PTFlashKernel {
 
@@ -104,6 +109,117 @@ makeParameters(const unsigned eosRegionIdx)
     }
     return params;
 }
+
+/*!
+ * \brief PTFlash::solve() on the kernel, for a caller that swaps the flash
+ *        class: the flash of a fluid state whose pressure and composition
+ *        carry derivatives, with the derivatives of L, x and y in the same
+ *        variables.
+ *
+ * As PTFlash::solve(): the cold or warm start from the state's K and L, the
+ * phase compositions and L (with derivatives) written back, and K = y / x
+ * for a split. A failed flash throws NumericalProblem. The kernel's
+ * derivative pass is isothermal and for one pressure: a temperature with
+ * derivatives or different phase pressures throw std::invalid_argument.
+ * The kernel's parameters are built from the EOS region in each call.
+ */
+template <class Scalar, class FluidSystem>
+class Solver
+{
+    static constexpr int N = FluidSystem::numComponents;
+    static constexpr int oil = FluidSystem::oilPhaseIdx;
+    static constexpr int gas = FluidSystem::gasPhaseIdx;
+
+    template <class Evaluation>
+    static constexpr int numDerivatives()
+    {
+        if constexpr (std::is_floating_point_v<Evaluation>) {
+            return 0;
+        }
+        else {
+            return Evaluation::numVars;
+        }
+    }
+
+public:
+    template <class FluidState>
+    static bool solve(FluidState& fluid_state,
+                      PTFlashMethod method,
+                      Scalar tolerance,
+                      const unsigned eosRegionIdx,
+                      int /*verbosity*/ = 0)
+    {
+        using Evaluation = typename FluidState::ValueType;
+        constexpr int Md = numDerivatives<Evaluation>();
+        const auto& p = fluid_state.pressure(oil);
+        if (Opm::getValue(fluid_state.pressure(gas)) != Opm::getValue(p)) {
+            throw std::invalid_argument("PTFlashKernel::Solver: the phase pressures differ");
+        }
+        if constexpr (Md > 0) {
+            const auto& T = fluid_state.temperature(0);
+            for (int k = 0; k < Md; ++k) {
+                if (T.derivative(k) != 0.0 || fluid_state.pressure(gas).derivative(k) != p.derivative(k)) {
+                    throw std::invalid_argument("PTFlashKernel::Solver: a thermal state, or phase pressures "
+                                                "with different derivatives");
+                }
+            }
+        }
+        const auto params = makeParameters<Scalar, FluidSystem>(eosRegionIdx);
+        Settings<Scalar> settings;
+        settings.method = methodFrom(method);
+        settings.tolerance = tolerance;
+        Vec<Scalar, N> z;
+        Vec<Scalar, N> K;
+        for (int c = 0; c < N; ++c) {
+            z[c] = Opm::getValue(fluid_state.moleFraction(c));
+            K[c] = Opm::getValue(fluid_state.K(c));
+        }
+        const Scalar pv = Opm::getValue(p);
+        const Scalar Tv = Opm::getValue(fluid_state.temperature(0));
+        const Scalar L0 = Opm::getValue(fluid_state.L());
+        Answer<Scalar, N> answer;
+        Vec<Vec<Scalar, (Md > 0 ? Md : 1)>, 2 * N + 1> d;
+        if constexpr (Md > 0) {
+            Vec<Vec<Scalar, N + 1>, Md> directions;
+            for (int k = 0; k < Md; ++k) {
+                directions[k][0] = p.derivative(k);
+                for (int c = 0; c < N; ++c) {
+                    directions[k][1 + c] = fluid_state.moleFraction(c).derivative(k);
+                }
+            }
+            answer = flash(params, pv, Tv, z, K, L0, settings, directions, d);
+        }
+        else {
+            answer = flash(params, pv, Tv, z, K, L0, settings);
+        }
+        if (answer.status != Status::ok) {
+            throw NumericalProblem("PTFlashKernel::Solver: the flash failed (status "
+                                   + std::to_string(static_cast<int>(answer.status)) + ")");
+        }
+        const auto withDerivatives = [&d](Scalar value, int row) {
+            Evaluation e = value;
+            if constexpr (Md > 0) {
+                for (int k = 0; k < Md; ++k) {
+                    e.setDerivative(k, d[row][k]);
+                }
+            }
+            else {
+                (void)d;
+                (void)row;
+            }
+            return e;
+        };
+        for (int c = 0; c < N; ++c) {
+            fluid_state.setMoleFraction(oil, c, withDerivatives(answer.x[c], c));
+            fluid_state.setMoleFraction(gas, c, withDerivatives(answer.y[c], N + c));
+            if (!answer.singlePhase) {
+                fluid_state.setKvalue(c, answer.y[c] / answer.x[c]);
+            }
+        }
+        fluid_state.setLvalue(answer.singlePhase ? Evaluation(answer.L) : withDerivatives(answer.L, 2 * N));
+        return answer.singlePhase;
+    }
+};
 
 } // namespace Opm::PTFlashKernel
 
