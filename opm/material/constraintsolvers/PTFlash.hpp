@@ -570,13 +570,15 @@ protected:
      *        \f$d_i = \ln z_i + \ln\varphi_i(\mathbf z)\f$, on the stable cubic
      *        root of the feed (the lower \f$\sum_i z_i d_i\f$).
      *
+     * \param[out] stable_phase_idx If given, the phase whose root is the stable one.
      * \return nothing where a fugacity coefficient is at its clamp
      */
     template <class FlashFluidState, class ComponentVector, class ParamCache>
     static std::optional<Dune::FieldVector<Scalar, numComponents>>
     feedTangentPlane_(const FlashFluidState& fluid_state,
                       const ComponentVector& z,
-                      ParamCache& param_cache)
+                      ParamCache& param_cache,
+                      int* stable_phase_idx = nullptr)
     {
         using PlaneVector = Dune::FieldVector<Scalar, numComponents>;
         FlashFluidState feed_state = fluid_state;
@@ -606,6 +608,9 @@ protected:
             if (!plane || phase_gibbs < plane_gibbs) {
                 plane = phase_plane;
                 plane_gibbs = phase_gibbs;
+                if (stable_phase_idx != nullptr) {
+                    *stable_phase_idx = static_cast<int>(phaseIdx);
+                }
             }
         }
         return plane;
@@ -757,6 +762,17 @@ protected:
                 const Scalar liquid_fraction = Opm::getValue(trial_L);
                 if (liquid_fraction > 0. && liquid_fraction < 1.
                     && !phasesCoincide_(fluid_state)) {
+                    // Substitution from the incoming ratios reaches a
+                    // stationary point below the feed, not necessarily the
+                    // stable split: where the liquid is unstable, the split
+                    // from the stability test of the feed replaces it if its
+                    // Gibbs energy is lower.
+                    if (!liquidPhaseIsStable_(fluid_state, incoming_state, eosRegionIdx,
+                                              verbosity)) {
+                        replaceByLowerSplit_(trial_K, trial_L, jacobian, fluid_state,
+                                             incoming_state, z, twoPhaseMethod, flash_tolerance,
+                                             eosRegionIdx, verbosity);
+                    }
                     K = trial_K;
                     L = trial_L;
                     newton_jacobian = std::move(jacobian);
@@ -770,6 +786,134 @@ protected:
         }
         fluid_state = incoming_state;
         return false;
+    }
+
+    /*!
+     * \brief The Gibbs energy of a split relative to RT,
+     *        \f$\sum_\alpha n_\alpha \sum_i w_{\alpha i} \ln (w_{\alpha i} \varphi_{\alpha i})\f$,
+     *        with \f$n\f$ = L for the liquid and 1 - L for the vapour.
+     */
+    template <class FlashFluidState>
+    static Scalar splitGibbsEnergy_(const FlashFluidState& fluid_state,
+                                    const Scalar L,
+                                    const unsigned eosRegionIdx)
+    {
+        using ParamCache =
+            typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
+        ParamCache param_cache(eosRegionIdx);
+        Scalar energy = 0.0;
+        for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
+                                        static_cast<unsigned>(gasPhaseIdx)}) {
+            param_cache.updatePhase(fluid_state, phaseIdx);
+            const Scalar amount = phaseIdx == static_cast<unsigned>(oilPhaseIdx) ? L : 1.0 - L;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Scalar w = Opm::getValue(fluid_state.moleFraction(phaseIdx, compIdx));
+                if (w > 0.) {
+                    const Scalar phi = Opm::getValue(
+                        FluidSystem::fugacityCoefficient(fluid_state, param_cache, phaseIdx, compIdx));
+                    energy += amount * w * std::log(w * phi);
+                }
+            }
+        }
+        return energy;
+    }
+
+    /*!
+     * \brief The split from the stability test of the feed in place of a
+     *        given one (K, L, the fluid state and the Newton Jacobian) when
+     *        its Gibbs energy is lower. The given split is kept when the test
+     *        finds the feed stable or its split fails.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static void replaceByLowerSplit_(ComponentVector& K,
+                                     typename FlashFluidState::ValueType& L,
+                                     std::optional<NewtonJacobian>& newton_jacobian,
+                                     FlashFluidState& fluid_state,
+                                     const FlashFluidState& incoming_state,
+                                     const ComponentVector& z,
+                                     const PTFlashMethod twoPhaseMethod,
+                                     const Scalar flash_tolerance,
+                                     const unsigned eosRegionIdx,
+                                     const int verbosity)
+    {
+        FlashFluidState other_state = incoming_state;
+        ComponentVector other_K;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            other_K[compIdx] = incoming_state.K(compIdx);
+        }
+        try {
+            bool feed_is_stable = false;
+            phaseStabilityTest_(feed_is_stable, other_K, other_state, z, eosRegionIdx, verbosity);
+            if (feed_is_stable) {
+                return;
+            }
+            OPM_FLASH_COUNT(rachfordRiceSolves);
+            typename FlashFluidState::ValueType other_L = RachfordRice::solve(other_K, z, 0);
+            if (!(other_L > 0. && other_L < 1.)) {
+                return;
+            }
+            auto other_jacobian = flash_2ph(z, twoPhaseMethod, other_K, other_L, other_state,
+                                            flash_tolerance, eosRegionIdx, verbosity);
+            keepHeavierPhaseInOilSlot_(z, twoPhaseMethod, other_K, other_L, other_state,
+                                       flash_tolerance, eosRegionIdx, verbosity, other_jacobian);
+            const Scalar other_fraction = Opm::getValue(other_L);
+            if (!(other_fraction > 0. && other_fraction < 1.) || phasesCoincide_(other_state)) {
+                return;
+            }
+            if (splitGibbsEnergy_(other_state, other_fraction, eosRegionIdx)
+                < splitGibbsEnergy_(fluid_state, Opm::getValue(L), eosRegionIdx)
+                      - stabilityTolerance) {
+                K = other_K;
+                L = other_L;
+                newton_jacobian = std::move(other_jacobian);
+                fluid_state = other_state;
+            }
+        }
+        catch (const NumericalProblem&) {
+        }
+        catch (const Dune::FMatrixError&) {
+        }
+    }
+
+    /*!
+     * \brief Whether a liquid-like trial phase grown from the liquid of a
+     *        converged split, with the ratios of the incoming state, finds
+     *        it stable.
+     *
+     * A split below the Gibbs energy of the feed proves the feed unstable,
+     * but the split that substitution reaches from Wilson's ratios is only a
+     * stationary point: where the feed can split in more than one way (two
+     * liquids, or a vapour with either liquid), it can be one with a higher
+     * Gibbs energy than the stable split. The phases of the stable split
+     * share a tangent plane that no composition lies below, so a liquid that
+     * is unstable marks a split that may not be the stable one (or a feed
+     * with three phases). The split from Wilson's ratios is a vapour and a
+     * light liquid, and the phase it misses is a denser liquid, which the
+     * liquid-like trial finds, measured against the liquid on its stable
+     * root.
+     */
+    template <class FlashFluidState>
+    static bool liquidPhaseIsStable_(const FlashFluidState& fluid_state,
+                                     const FlashFluidState& incoming_state,
+                                     const unsigned eosRegionIdx,
+                                     const int verbosity)
+    {
+        using ValueType = typename FlashFluidState::ValueType;
+        using ParamCache = typename FluidSystem::template ParameterCache<ValueType>;
+        Dune::FieldVector<Scalar, numComponents> liquid, trial_K;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            liquid[compIdx] = Opm::getValue(fluid_state.moleFraction(oilPhaseIdx, compIdx));
+            trial_K[compIdx] = Opm::getValue(incoming_state.K(compIdx));
+        }
+        ParamCache param_cache(eosRegionIdx);
+        int stable_phase_idx = static_cast<int>(oilPhaseIdx);
+        feedTangentPlane_(fluid_state, liquid, param_cache, &stable_phase_idx);
+        bool is_trivial = false;
+        Dune::FieldVector<Scalar, numComponents> trial_composition;
+        ValueType trial_sum = 0.0;
+        checkStability_(fluid_state, is_trivial, trial_K, trial_composition, trial_sum, liquid,
+                        /*is_vapour_trial=*/false, stable_phase_idx, eosRegionIdx, verbosity);
+        return is_trivial || trial_sum < 1.0 + stabilityTolerance;
     }
 
     /*!
@@ -928,21 +1072,41 @@ protected:
                                 const unsigned eosRegionIdx,
                                 int verbosity)
     {
-        using FlashEval = typename FlashFluidState::ValueType;
-        using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
-        using ParamCache = typename FluidSystem::template ParameterCache<FlashEval>;
-
         // The trial composition is evaluated on its candidate phase root. The
         // feed composition supplies the reference fugacities on the opposite
         // root: liquid for a vapour-like trial, and vapour for a liquid-like one.
         // This opposite-root choice is an implementation convention, not a
         // consequence of the tangent-plane equations.
+        const int reference_phase_idx
+            = is_vapour_trial ? static_cast<int>(oilPhaseIdx) : static_cast<int>(gasPhaseIdx);
+        checkStability_(fluid_state, isTrivial, K, trial_composition, trial_sum, z,
+                        is_vapour_trial, reference_phase_idx, eosRegionIdx, verbosity);
+    }
+
+    /*!
+     * \brief checkStability_() with the reference fugacities of the feed on
+     *        the cubic root of phase \p reference_phase_idx.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static void checkStability_(const FlashFluidState& fluid_state,
+                                bool& isTrivial,
+                                ComponentVector& K,
+                                ComponentVector& trial_composition,
+                                typename FlashFluidState::ValueType& trial_sum,
+                                const ComponentVector& z,
+                                bool is_vapour_trial,
+                                const int reference_phase_idx,
+                                const unsigned eosRegionIdx,
+                                int verbosity)
+    {
+        using FlashEval = typename FlashFluidState::ValueType;
+        using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
+        using ParamCache = typename FluidSystem::template ParameterCache<FlashEval>;
+
         FlashFluidState trial_state = fluid_state;
         FlashFluidState reference_state = fluid_state;
         const int trial_phase_idx
             = is_vapour_trial ? static_cast<int>(gasPhaseIdx) : static_cast<int>(oilPhaseIdx);
-        const int reference_phase_idx
-            = is_vapour_trial ? static_cast<int>(oilPhaseIdx) : static_cast<int>(gasPhaseIdx);
         // Stability is a property of the mixture at its own pressure. A trial
         // at the other phase pressure would see the feed's fugacities shifted
         // by the pressure ratio, so its collapse onto the feed would end with
