@@ -229,7 +229,9 @@ private:
     // derivatives and neither it nor the component's constants have changed.
     // The term costs four powers per component and phase, and is the same in
     // every cell of an isothermal run. The value is the one the computation
-    // gives, to the last bit.
+    // with LhsEval gives, to the last bit: it is remembered from that
+    // computation, since an evaluation divides by a scalar through its
+    // reciprocal and a scalar computation can differ in the last bit.
     template <class LhsEval>
     static LhsEval componentLowPressureViscosity_(const LhsEval& T,
                                                   const unsigned compIdx,
@@ -257,7 +259,7 @@ private:
         const Scalar temperature = Opm::getValue(T);
         if (!(last.T == temperature && last.T_c == T_c && last.Mm == Mm && last.p_ca == p_ca)) {
             last = Memory{temperature, T_c, Mm, p_ca,
-                          stielThodosLowPressureComponentViscosity_(temperature, T_c, Mm, p_ca)};
+                          Opm::getValue(stielThodosLowPressureComponentViscosity_(T, T_c, Mm, p_ca))};
         }
         return LhsEval(last.value);
     }

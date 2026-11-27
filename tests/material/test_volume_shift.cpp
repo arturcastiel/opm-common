@@ -405,6 +405,34 @@ BOOST_AUTO_TEST_CASE(TheRememberedComponentViscosityIsTheComputedOne)
     BOOST_CHECK_NE(computed.derivative(0), 0.0);
 }
 
+BOOST_AUTO_TEST_CASE(TheRememberedViscosityIsTheComputedOneAtEveryTemperature)
+{
+    // As above, over a range of temperatures: the remembered term must be the
+    // one the evaluation computes, which divides by multiplying with the
+    // reciprocal, not the one a plain scalar division gives. The two differ in
+    // the last bit for some temperatures and components.
+    using Evaluation = Opm::DenseAd::Evaluation<Scalar, 1>;
+    const auto viscosity = [](const Evaluation& T) {
+        Opm::CompositionalFluidState<Evaluation, UnshiftedSystem> fs;
+        fs.setTemperature(T);
+        fs.setPressure(UnshiftedSystem::gasPhaseIdx, Evaluation(pressure));
+        for (int c = 0; c < numComponents; ++c) {
+            fs.setMoleFraction(UnshiftedSystem::gasPhaseIdx, c, Evaluation(z[c]));
+        }
+        typename UnshiftedSystem::template ParameterCache<Evaluation> paramCache(/*eosRegionIdx=*/0);
+        paramCache.updatePhase(fs, UnshiftedSystem::gasPhaseIdx);
+        return UnshiftedSystem::viscosity(fs, paramCache, UnshiftedSystem::gasPhaseIdx);
+    };
+    int differing = 0;
+    for (int k = 0; k < 200; ++k) {
+        const Scalar T = 300.0 + 1.37 * k;
+        const Evaluation computed = viscosity(Evaluation::createVariable(T, 0));
+        const Evaluation remembered = viscosity(Evaluation(T));
+        differing += remembered.value() != computed.value();
+    }
+    BOOST_CHECK_EQUAL(differing, 0);
+}
+
 BOOST_AUTO_TEST_CASE(TheShiftedPathCarriesItsDerivatives)
 {
     // Compare pressure and composition derivatives with central differences.
