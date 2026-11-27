@@ -1189,8 +1189,8 @@ protected:
 
         // Each flash unknown is an independent automatic-differentiation variable.
         using NewtonEval = DenseAd::Evaluation<Scalar, num_unknowns>;
-        std::vector<NewtonEval> liquid_composition(numComponents);
-        std::vector<NewtonEval> vapour_composition(numComponents);
+        std::array<NewtonEval, numComponents> liquid_composition;
+        std::array<NewtonEval, numComponents> vapour_composition;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             liquid_composition[compIdx]
                 = NewtonEval(fluid_state.moleFraction(oilPhaseIdx, compIdx), compIdx);
@@ -1341,8 +1341,8 @@ protected:
                                 Dune::FieldVector<double, num_equations>& residual)
     {
         using Eval = DenseAd::Evaluation<double, num_unknowns>;
-        std::vector<Eval> liquid_composition(numComponents);
-        std::vector<Eval> vapour_composition(numComponents);
+        std::array<Eval, numComponents> liquid_composition;
+        std::array<Eval, numComponents> vapour_composition;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             liquid_composition[compIdx] = fluid_state.moleFraction(oilPhaseIdx, compIdx);
             vapour_composition[compIdx] = fluid_state.moleFraction(gasPhaseIdx, compIdx);
