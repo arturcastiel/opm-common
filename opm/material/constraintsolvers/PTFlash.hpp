@@ -99,15 +99,8 @@ class PTFlash
     // trivial solution with all equilibrium ratios at one.
     static constexpr Scalar substitutionTolerance = 1e-10;
     static constexpr Scalar trivialSolutionTolerance = 1e-5;
-    // The stability bypass of single-phase states, see stabilityBypass_():
-    // the windows in composition and relative pressure (b / tolerance) and in
-    // temperature (b times the temperature window, in K), with b the
-    // critical distance of the reference state, and the number of reference
-    // states each thread remembers. MultiComponentFlash.jl uses 10 and 10;
-    // these are the widest windows that changed no phase state on the
-    // benchmark maps of an earlier study (10 and 10 changed 44 states).
-    static constexpr Scalar stabilityBypassTolerance = 100;
-    static constexpr Scalar stabilityBypassTemperatureWindow = 0.3;
+    // The number of reference states each thread remembers for the
+    // stability bypass, see stabilityBypass_().
     static constexpr std::size_t stabilityMemorySize = std::size_t{1} << 16;
 
 public:
@@ -1665,9 +1658,9 @@ protected:
      * A state that comes in single-phase (\f$L\f$ of 0 or 1) with the
      * incoming ratios of a reference state from rememberReference_() stays
      * single-phase without a stability test when, with the critical distance
-     * \f$b\f$ of the reference, the tolerance \f$t\f$
-     * (stabilityBypassTolerance) and the temperature window \f$w\f$
-     * (stabilityBypassTemperatureWindow),
+     * \f$b\f$ of the reference, the tolerance \f$t\f$ and the temperature
+     * window \f$w\f$ of PTFlashApproximations (bypassTolerance,
+     * bypassTemperatureWindow),
      *
      * \f[ \max_i |z_i - z_i^{\mathrm{ref}}| < b / t, \qquad
      *     |p - p^{\mathrm{ref}}| < b\,p / t, \qquad
@@ -1696,16 +1689,17 @@ protected:
         }
         const Scalar pressure = Opm::getValue(fluid_state.pressure(0));
         const Scalar temperature = Opm::getValue(fluid_state.temperature(0));
+        const Scalar tolerance = PTFlashApproximations::get().bypassTolerance;
+        const Scalar temperature_window = PTFlashApproximations::get().bypassTemperatureWindow;
         const auto inside_window = [&](const Scalar distance) {
-            if (!(std::abs(pressure - reference.pressure)
-                      < distance * pressure / stabilityBypassTolerance
+            if (!(std::abs(pressure - reference.pressure) < distance * pressure / tolerance
                   && std::abs(temperature - reference.temperature)
-                      < stabilityBypassTemperatureWindow * distance)) {
+                      < temperature_window * distance)) {
                 return false;
             }
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 if (!(std::abs(Opm::getValue(z[compIdx]) - reference.composition[compIdx])
-                      < distance / stabilityBypassTolerance)) {
+                      < distance / tolerance)) {
                     return false;
                 }
             }
