@@ -159,7 +159,12 @@ public:
         Evaluation Vm = 0;
         Valgrind::SetUndefined(Vm);
         Evaluation Z[3] = {0.0, 0.0, 0.0};
-        int numSol = cubicRoots(Z, a1, a2, a3, a4);
+        // Only the root of the phase is computed: the largest for the vapour,
+        // the smallest for the liquid unless it is at or below the covolume.
+        int numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, isGasPhase);
+        if (numSol == 3 && !isGasPhase && !(Z[0] > B)) {
+            numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, /*largest=*/true);
+        }
 
         // pick correct root
         const Evaluation RT_p = R * T / p;
