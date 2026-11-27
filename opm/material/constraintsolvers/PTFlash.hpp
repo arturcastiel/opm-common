@@ -1709,9 +1709,23 @@ protected:
                                        reuse_newton ? nullptr : &vapour_jacobian,
                                        &fugacity_state);
             if constexpr (isThermal) {
-                fugacityDerivatives_<false, false>(fluid_state_scalar, eosRegionIdx,
-                                                   liquid_jacobian, vapour_jacobian,
-                                                   fugacity_state);
+                // A caller's temperature without derivatives, as the P-H
+                // flash passes it, multiplies that column by zero.
+                const auto& temperature = fluid_state.temperature(0);
+                bool temperature_varies = false;
+                for (int idx = 0; idx < temperature.size(); ++idx) {
+                    temperature_varies = temperature_varies || temperature.derivative(idx) != 0.0;
+                }
+                if (temperature_varies) {
+                    fugacityDerivatives_<false, false>(fluid_state_scalar, eosRegionIdx,
+                                                       liquid_jacobian, vapour_jacobian,
+                                                       fugacity_state);
+                }
+                else {
+                    for (unsigned row = 0; row < numComponents; ++row) {
+                        fugacity_state[row][2] = 0.0;
+                    }
+                }
             }
         }
         else if (reuse_newton) {
