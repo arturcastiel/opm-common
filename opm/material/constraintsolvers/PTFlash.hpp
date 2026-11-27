@@ -3049,8 +3049,7 @@ protected:
      * extrapolateSubstitution_()), which extrapolates \f$\ln K\f$.
      * Substitution never increases the Gibbs energy of the split, see
      * splitGibbsEnergy_(); the extrapolated ratios are kept only if they
-     * lower it, otherwise the iteration continues from the plain step. The
-     * limit is then 1000 steps.
+     * lower it, otherwise the iteration continues from the plain step.
      */
     template <class FlashFluidState, class ComponentVector>
     static bool successiveSubstitutionComposition_(ComponentVector& K,
@@ -3064,9 +3063,9 @@ protected:
                                                    const bool extrapolate = false)
     {
         // Limit conditioning passes before Newton; standalone substitution runs
-        // longer. With the extrapolation, the limit only stops a split that
-        // does not converge.
-        const int max_iterations = run_newton_afterwards ? maxHybridSubstitutionSteps : (extrapolate ? 1000 : 100);
+        // longer. A warm start without a split near its ratios only ends at
+        // the limit, so the extrapolation keeps it.
+        const int max_iterations = run_newton_afterwards ? maxHybridSubstitutionSteps : 100;
 
         // Print initial guess
         if (verbosity >= 1) {
