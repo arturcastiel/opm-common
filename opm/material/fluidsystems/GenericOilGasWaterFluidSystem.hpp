@@ -748,15 +748,23 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             return eos_regions_.front().components.size() == NumComp;
         }
 
-        // Rejects a region the fluid system does not hold.
+        // Rejects a region the fluid system does not hold. Every component
+        // parameter lookup checks its region, so the comparison stays inline and
+        // only the error is raised out of line.
         static void checkEosRegion_(const unsigned eosRegionIdx)
         {
-            if (eosRegionIdx >= numEosRegions()) {
-                throw std::out_of_range {
-                    fmt::format("EOS region {} is selected, but the fluid system has {}.",
-                                eosRegionIdx + 1, numEosRegions())
-                };
+            if (eosRegionIdx >= numEosRegions()) [[unlikely]] {
+                throwUnknownEosRegion_(eosRegionIdx);
             }
+        }
+
+        [[noreturn, gnu::cold, gnu::noinline]]
+        static void throwUnknownEosRegion_(const unsigned eosRegionIdx)
+        {
+            throw std::out_of_range {
+                fmt::format("EOS region {} is selected, but the fluid system has {}.",
+                            eosRegionIdx + 1, numEosRegions())
+            };
         }
 
         static const std::vector<ComponentParam>&
