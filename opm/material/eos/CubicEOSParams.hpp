@@ -38,6 +38,7 @@
 
 #include <array>
 #include <cmath>
+#include <type_traits>
 
 #include <fmt/format.h>
 
@@ -123,10 +124,18 @@ public:
         // Update Aij
         updateACache_();
 
-        // The SSHIFT factor of the fugacity coefficients, exp(-s_i B_i).
+        // The SSHIFT factor of the fugacity coefficients, exp(-s_i B_i); on
+        // values, exactly one without a shift. With derivatives the
+        // exponential stays, so their signed zeros are kept.
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-            translation_[compIdx]
-                = exp(-FluidSystem::volumeShift(compIdx, eosRegionIdx_) * Bi(compIdx));
+            const auto shift = FluidSystem::volumeShift(compIdx, eosRegionIdx_);
+            if constexpr (std::is_floating_point_v<Scalar>) {
+                if (shift == 0) {
+                    translation_[compIdx] = 1.0;
+                    continue;
+                }
+            }
+            translation_[compIdx] = exp(-shift * Bi(compIdx));
         }
 
         pureTemperature_ = temperature;
