@@ -338,14 +338,26 @@ protected:
                                 "The two-phase flash converged to coincident phases after "
                                 "stability analysis identified an unstable mixture");
             }
+            // A warm start skipped the stability test, so nothing has shown
+            // that one phase is not the stable state. Its split is kept only
+            // when its Gibbs energy is below the feed's, which proves it. The
+            // proof needs one pressure for both phases.
+            const bool uncertified_warm_split = !is_cold_start && split_succeeded
+                && !is_single_phase && !phases_coincide
+                && fluid_state.pressure(oilPhaseIdx) == fluid_state.pressure(gasPhaseIdx)
+                && !splitIsBelowFeed_(fluid_state, z_scalar, L_scalar, eosRegionIdx);
             // A warm start must be reassessed from Wilson estimates because its
             // stored K may be a trivial fixed point.
-            if (!split_succeeded || (phases_coincide && !is_cold_start)) {
+            if (!split_succeeded || (phases_coincide && !is_cold_start) || uncertified_warm_split) {
                 // A coincident trial has no phase direction to preserve.
                 is_negative_flash = false;
                 if (phases_coincide && verbosity >= 1) {
                     OpmLog::debug("The two-phase flash converged to coincident phases; "
                                   "reassessing phase stability.");
+                }
+                if (uncertified_warm_split && verbosity >= 1) {
+                    OpmLog::debug("The warm-started split is not below the feed in Gibbs "
+                                  "energy; reassessing phase stability.");
                 }
 
                 // A uniform K vector also represents coincident normalised
@@ -466,6 +478,12 @@ protected:
             fluid_state.setMoleFraction(
                 gasPhaseIdx, compIdx, fluid_state.moleFraction(oilPhaseIdx, compIdx));
             fluid_state.setMoleFraction(oilPhaseIdx, compIdx, liquid_mole_fraction);
+            // The coefficients stay with their compositions.
+            const auto liquid_fugacity_coefficient
+                = fluid_state.fugacityCoefficient(gasPhaseIdx, compIdx);
+            fluid_state.setFugacityCoefficient(
+                gasPhaseIdx, compIdx, fluid_state.fugacityCoefficient(oilPhaseIdx, compIdx));
+            fluid_state.setFugacityCoefficient(oilPhaseIdx, compIdx, liquid_fugacity_coefficient);
         }
         L = 1 - L;
         newton_jacobian.reset();
@@ -998,6 +1016,106 @@ protected:
     }
 
     /*!
+     * \brief Whether a two-phase split is lower in Gibbs energy than the
+     *        one-phase feed, at one pressure for both phases.
+     *
+     * With the tangent plane of the feed on its stable root,
+     * \f$d_i = \ln z_i + \ln \phi_i(\mathbf z)\f$, and the tangent-plane distance
+     * \f$\mathrm{tpd}(\mathbf w) = \sum_i w_i (\ln w_i + \ln \phi_i(\mathbf w) - d_i)\f$,
+     *
+     * \f[ L\,\mathrm{tpd}(\mathbf x) + (1 - L)\,\mathrm{tpd}(\mathbf y)
+     *   = \frac{G_{split} - G_{feed}}{RT} \f]
+     *
+     * for a split that conserves the feed. A value below
+     * \f$-\epsilon\f$ (the stability tolerance) puts a phase of the split below
+     * the tangent plane, which proves the feed unstable, and the split lower
+     * than the single phase. It does not show that the split is the lowest.
+     *
+     * The split's fugacity coefficients are those the fluid state holds for
+     * its phase compositions. A root other than the stable one only raises
+     * \f$\mathrm{tpd}\f$, so the test stays a proof. Coefficients near the
+     * clamp of the equation of state prove nothing, and give false.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static bool splitIsBelowFeed_(const FlashFluidState& fluid_state,
+                                  const ComponentVector& z,
+                                  const Scalar L,
+                                  const unsigned eosRegionIdx)
+    {
+        // Within a factor of two of the clamp of CubicEOS, also with a volume shift.
+        const auto is_unclamped
+            = [](const Scalar fugacity_coefficient) {
+                  return fugacity_coefficient > 2e-10 && fugacity_coefficient < 5e9;
+              };
+        using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
+        FlashFluidState feed_state = fluid_state;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            feed_state.setMoleFraction(oilPhaseIdx, compIdx, z[compIdx]);
+            feed_state.setMoleFraction(gasPhaseIdx, compIdx, z[compIdx]);
+        }
+        // The feed's tangent plane on its stable root: the one with the lower
+        // Gibbs energy. With one real root both phase labels share it.
+        ComponentVector tangent_plane(0.);
+        Scalar feed_gibbs_energy = std::numeric_limits<Scalar>::max();
+        try {
+            ParamCache param_cache(eosRegionIdx);
+            for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
+                param_cache.updatePhase(feed_state, phaseIdx);
+                ComponentVector plane(0.);
+                Scalar gibbs_energy = 0;
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    if (!(z[compIdx] > 0)) {
+                        continue;
+                    }
+                    const Scalar fugacity_coefficient = FluidSystem::fugacityCoefficient(
+                        feed_state, param_cache, phaseIdx, compIdx);
+                    if (!is_unclamped(fugacity_coefficient)) {
+                        return false;
+                    }
+                    plane[compIdx] = std::log(z[compIdx] * fugacity_coefficient);
+                    gibbs_energy += z[compIdx] * plane[compIdx];
+                }
+                if (gibbs_energy < feed_gibbs_energy) {
+                    feed_gibbs_energy = gibbs_energy;
+                    tangent_plane = plane;
+                }
+            }
+        }
+        catch (const NumericalProblem&) {
+            return false;
+        }
+
+        const auto tangent_plane_distance = [&](const int phaseIdx, Scalar& distance) {
+            Scalar total = 0;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                total += fluid_state.moleFraction(phaseIdx, compIdx);
+            }
+            distance = 0;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Scalar mole_fraction = fluid_state.moleFraction(phaseIdx, compIdx) / total;
+                if (!(z[compIdx] > 0) || !(mole_fraction > 0)) {
+                    continue;
+                }
+                const Scalar fugacity_coefficient
+                    = fluid_state.fugacityCoefficient(phaseIdx, compIdx);
+                if (!is_unclamped(fugacity_coefficient)) {
+                    return false;
+                }
+                distance += mole_fraction
+                    * (std::log(mole_fraction * fugacity_coefficient) - tangent_plane[compIdx]);
+            }
+            return std::isfinite(distance);
+        };
+        Scalar liquid_distance = 0;
+        Scalar vapour_distance = 0;
+        if (!tangent_plane_distance(oilPhaseIdx, liquid_distance)
+            || !tangent_plane_distance(gasPhaseIdx, vapour_distance)) {
+            return false;
+        }
+        return L * liquid_distance + (1 - L) * vapour_distance < -stabilityTolerance;
+    }
+
+    /*!
      * \brief Newton's method for the two-phase compositions.
      *
      * The unknowns are \f$(\mathbf x, \mathbf y, L)\f$ and the residuals,
@@ -1189,7 +1307,8 @@ protected:
                             Opm::getValue(liquid_fraction)));
         }
 
-        // Copy the converged unknowns to the caller and the explicit K/L outputs.
+        // Copy the converged unknowns to the caller and the explicit K/L outputs,
+        // with the fugacity coefficients the convergence test was evaluated at.
         for (unsigned idx = 0; idx < numComponents; ++idx) {
             const auto liquid_mole_fraction
                 = Opm::getValue(newton_state.moleFraction(oilPhaseIdx, idx));
@@ -1197,6 +1316,10 @@ protected:
             const auto vapour_mole_fraction
                 = Opm::getValue(newton_state.moleFraction(gasPhaseIdx, idx));
             fluid_state.setMoleFraction(FluidSystem::gasPhaseIdx, idx, vapour_mole_fraction);
+            for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
+                fluid_state.setFugacityCoefficient(
+                    phaseIdx, idx, Opm::getValue(newton_state.fugacityCoefficient(phaseIdx, idx)));
+            }
             // An absent component has y/x = 0/0 and keeps its incoming ratio.
             if (liquid_mole_fraction > 0) {
                 const auto equilibrium_ratio = Opm::getValue(newton_state.K(idx));
