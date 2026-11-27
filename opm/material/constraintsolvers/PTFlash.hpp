@@ -204,13 +204,7 @@ public:
             typename FluidSystem::template ParameterCache<typename FluidState::ValueType>;
         ParamCache param_cache(eosRegionIdx);
         for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
-            param_cache.updatePhase(fluid_state, phaseIdx);
-            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                fluid_state.setFugacityCoefficient(
-                    phaseIdx,
-                    compIdx,
-                    FluidSystem::fugacityCoefficient(fluid_state, param_cache, phaseIdx, compIdx));
-            }
+            updateFugacityCoefficients_(fluid_state, param_cache, phaseIdx);
         }
         return is_single_phase;
     }
@@ -625,6 +619,38 @@ protected:
     }
 
     /*!
+     * \brief Updates a phase in the parameter cache and stores the fugacity
+     *        coefficients of all its components in the fluid state.
+     *
+     * A fluid system with fugacityCoefficients() evaluates the terms the
+     * components share once; others are asked one component at a time.
+     */
+    template <class FlashFluidState, class ParamCache>
+    static void updateFugacityCoefficients_(FlashFluidState& fluid_state,
+                                            ParamCache& param_cache,
+                                            const unsigned phaseIdx)
+    {
+        using Eval = typename FlashFluidState::ValueType;
+        param_cache.updatePhase(fluid_state, phaseIdx);
+        if constexpr (requires(std::array<Eval, numComponents>& coefficients) {
+                          FluidSystem::fugacityCoefficients(
+                              fluid_state, param_cache, phaseIdx, coefficients);
+                      }) {
+            std::array<Eval, numComponents> coefficients;
+            FluidSystem::fugacityCoefficients(fluid_state, param_cache, phaseIdx, coefficients);
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                fluid_state.setFugacityCoefficient(phaseIdx, compIdx, coefficients[compIdx]);
+            }
+        } else {
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Eval fugacity_coefficient
+                    = FluidSystem::fugacityCoefficient(fluid_state, param_cache, phaseIdx, compIdx);
+                fluid_state.setFugacityCoefficient(phaseIdx, compIdx, fugacity_coefficient);
+            }
+        }
+    }
+
+    /*!
      * \brief One trial phase of Michelsen's stability analysis.
      *
      * A trial phase with mole numbers \f$W_i = K_i z_i\f$ (vapour-like) or
@@ -704,11 +730,16 @@ protected:
             reference_state.setMoleFraction(reference_phase_idx, compIdx, z[compIdx]);
         }
         trial_param_cache.updatePhase(reference_state, reference_phase_idx);
-        for (int compIdx=0; compIdx<numComponents; ++compIdx){
-            const auto reference_fugacity_coefficient = CubicEOS::computeFugacityCoefficient(
-                reference_state, trial_param_cache, reference_phase_idx, compIdx);
-            reference_state.setFugacityCoefficient(
-                reference_phase_idx, compIdx, reference_fugacity_coefficient);
+        {
+            std::array<FlashEval, numComponents> reference_fugacity_coefficients;
+            CubicEOS::computeFugacityCoefficients(reference_state,
+                                                  trial_param_cache,
+                                                  reference_phase_idx,
+                                                  reference_fugacity_coefficients);
+            for (int compIdx=0; compIdx<numComponents; ++compIdx){
+                reference_state.setFugacityCoefficient(
+                    reference_phase_idx, compIdx, reference_fugacity_coefficients[compIdx]);
+            }
         }
 
         // Setup output
@@ -736,11 +767,16 @@ protected:
             trial_param_cache.updatePhase(trial_state, trial_phase_idx);
 
             // Fugacity coefficients of the trial phase.
-            for (int compIdx=0; compIdx<numComponents; ++compIdx){
-                const auto trial_fugacity_coefficient = CubicEOS::computeFugacityCoefficient(
-                    trial_state, trial_param_cache, trial_phase_idx, compIdx);
-                trial_state.setFugacityCoefficient(
-                    trial_phase_idx, compIdx, trial_fugacity_coefficient);
+            {
+                std::array<FlashEval, numComponents> trial_fugacity_coefficients;
+                CubicEOS::computeFugacityCoefficients(trial_state,
+                                                      trial_param_cache,
+                                                      trial_phase_idx,
+                                                      trial_fugacity_coefficients);
+                for (int compIdx=0; compIdx<numComponents; ++compIdx){
+                    trial_state.setFugacityCoefficient(
+                        trial_phase_idx, compIdx, trial_fugacity_coefficients[compIdx]);
+                }
             }
 
             // The substitution factors R_i of the brief.
@@ -1110,12 +1146,7 @@ protected:
         ParamCache paramCache(eosRegionIdx);
 
         for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
-            paramCache.updatePhase(newton_state, phaseIdx);
-            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                NewtonEval fugacity_coefficient
-                    = FluidSystem::fugacityCoefficient(newton_state, paramCache, phaseIdx, compIdx);
-                newton_state.setFugacityCoefficient(phaseIdx, compIdx, fugacity_coefficient);
-            }
+            updateFugacityCoefficients_(newton_state, paramCache, phaseIdx);
         }
         bool converged = false;
         unsigned iteration = 0;
@@ -1155,12 +1186,7 @@ protected:
             newton_state.setLvalue(liquid_fraction);
 
             for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
-                paramCache.updatePhase(newton_state, phaseIdx);
-                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    NewtonEval fugacity_coefficient = FluidSystem::fugacityCoefficient(
-                        newton_state, paramCache, phaseIdx, compIdx);
-                    newton_state.setFugacityCoefficient(phaseIdx, compIdx, fugacity_coefficient);
-                }
+                updateFugacityCoefficients_(newton_state, paramCache, phaseIdx);
             }
             ++iteration;
         }
@@ -1338,13 +1364,7 @@ protected:
         using UnknownParamCache = typename FluidSystem::template ParameterCache<UnknownEval>;
         UnknownParamCache unknown_param_cache(eosRegionIdx);
         for (unsigned phase_idx = 0; phase_idx < numMisciblePhases; ++phase_idx) {
-            unknown_param_cache.updatePhase(unknown_derivative_state, phase_idx);
-            for (unsigned comp_idx = 0; comp_idx < numComponents; ++comp_idx) {
-                UnknownEval fugacity_coefficient = FluidSystem::fugacityCoefficient(
-                    unknown_derivative_state, unknown_param_cache, phase_idx, comp_idx);
-                unknown_derivative_state.setFugacityCoefficient(
-                    phase_idx, comp_idx, fugacity_coefficient);
-            }
+            updateFugacityCoefficients_(unknown_derivative_state, unknown_param_cache, phase_idx);
         }
 
         using UnknownResidual = Dune::FieldVector<Scalar, num_equations>;
@@ -1465,13 +1485,7 @@ protected:
         using StateParamCache = typename FluidSystem::template ParameterCache<StateEval>;
         StateParamCache state_param_cache(eosRegionIdx);
         for (unsigned phase_idx = 0; phase_idx < numMisciblePhases; ++phase_idx) {
-            state_param_cache.updatePhase(state_derivative_state, phase_idx);
-            for (unsigned comp_idx = 0; comp_idx < numComponents; ++comp_idx) {
-                StateEval fugacity_coefficient = FluidSystem::fugacityCoefficient(
-                    state_derivative_state, state_param_cache, phase_idx, comp_idx);
-                state_derivative_state.setFugacityCoefficient(
-                    phase_idx, comp_idx, fugacity_coefficient);
-            }
+            updateFugacityCoefficients_(state_derivative_state, state_param_cache, phase_idx);
         }
 
         using StateResidual = Dune::FieldVector<Scalar, num_equations>;
@@ -1626,12 +1640,7 @@ protected:
 
             // Calculate fugacity coefficient
             for (int phaseIdx=0; phaseIdx<numMisciblePhases; ++phaseIdx){
-                paramCache.updatePhase(fluid_state, phaseIdx);
-                for (int compIdx=0; compIdx<numComponents; ++compIdx){
-                    const auto fugacity_coefficient = FluidSystem::fugacityCoefficient(
-                        fluid_state, paramCache, phaseIdx, compIdx);
-                    fluid_state.setFugacityCoefficient(phaseIdx, compIdx, fugacity_coefficient);
-                }
+                updateFugacityCoefficients_(fluid_state, paramCache, phaseIdx);
             }
 
             // Calculate fugacity ratio
