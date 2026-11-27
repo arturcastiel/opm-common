@@ -692,16 +692,21 @@ protected:
             }
         }
 
+        // The trial's parameter cache lives across the iterations: temperature
+        // and pressure are fixed, so it computes the pure-component parameters
+        // once. It evaluates the reference phase first, whose pure parameters
+        // the trial phase then takes.
+        ParamCache trial_param_cache(eosRegionIdx);
+
         // The reference state is the feed: its fugacities do not change while
         // the trial phase grows, so they are evaluated once.
         for (int compIdx=0; compIdx<numComponents; ++compIdx){
             reference_state.setMoleFraction(reference_phase_idx, compIdx, z[compIdx]);
         }
-        ParamCache reference_param_cache(eosRegionIdx);
-        reference_param_cache.updatePhase(reference_state, reference_phase_idx);
+        trial_param_cache.updatePhase(reference_state, reference_phase_idx);
         for (int compIdx=0; compIdx<numComponents; ++compIdx){
             const auto reference_fugacity_coefficient = CubicEOS::computeFugacityCoefficient(
-                reference_state, reference_param_cache, reference_phase_idx, compIdx);
+                reference_state, trial_param_cache, reference_phase_idx, compIdx);
             reference_state.setFugacityCoefficient(
                 reference_phase_idx, compIdx, reference_fugacity_coefficient);
         }
@@ -710,10 +715,6 @@ protected:
         if (verbosity >= 3) {
             OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}", "Iteration", "K-Norm", "R-Norm"));
         }
-
-        // The trial's parameter cache lives across the iterations: temperature
-        // and pressure are fixed, so it computes the pure-component parameters once.
-        ParamCache trial_param_cache(eosRegionIdx);
 
         // Grow the trial phase out of the mixture and find a stationary point
         // of the tangent-plane-distance function.
