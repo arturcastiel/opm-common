@@ -23,10 +23,19 @@
 #ifndef OPM_PTFLASH_APPROXIMATIONS_HPP
 #define OPM_PTFLASH_APPROXIMATIONS_HPP
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 
 namespace Opm {
+
+//! What the on-demand flash table of PTFlashTable.hpp does for a P-T flash.
+enum class PTFlashTableMode {
+    Off,         //!< every flash is solved without the table
+    Exact,       //!< all-two-phase cells give the start of the split
+    Skip,        //!< Exact, and all-single-phase cells answer single-phase
+    Approximate, //!< cells with one phase state give the answer
+};
 
 /*!
  * \brief The optional speed-ups of PTFlash that give approximate answers,
@@ -39,6 +48,13 @@ namespace Opm {
  * | variable | values | default | what it does |
  * |---|---|---|---|
  * | OPM_FLASH_BYPASS | 0, 1 | 0 | stability bypass near a decisively stable state, see PTFlash |
+ * | OPM_FLASH_OBL | off, exact, skip, approx | off | the table of PTFlashTable, see PTFlashTableMode |
+ * | OPM_FLASH_OBL_N | intervals per axis | 32 | the table's resolution |
+ * | OPM_FLASH_OBL_NEGATIVE | 0, 1 | 1 | boundary cells from negative-flash vertices |
+ * | OPM_FLASH_OBL_MARGIN | ln K error | 0.05 | margin of a single-phase verdict in a boundary cell |
+ * | OPM_FLASH_OBL_WARM | 0, 1 | 0 | a split from an earlier flash also starts from the table |
+ * | OPM_FLASH_OBL_ACCEPT | tolerance | 0 | approx: largest |ln(f_L/f_V)| of an interpolated split |
+ * | OPM_FLASH_OBL_INTERP | multilinear, simplex | by size | interpolation; simplex from four components |
  * | OPM_FLASH_APPROX_STATS | 0, 1 | 0 | what the options did, on stderr at exit |
  */
 struct PTFlashApproximations
@@ -47,6 +63,31 @@ struct PTFlashApproximations
     //! decisive stays single-phase without a test (the critical distance of
     //! MultiComponentFlash.jl).
     bool stabilityBypass = false;
+    //! The on-demand flash table, see PTFlashTable.
+    PTFlashTableMode table = PTFlashTableMode::Off;
+    int intervals = 32; //!< intervals per axis over the nominal ranges below
+    double pressureMin = 1e5; //!< [Pa], the ln p axis
+    double pressureMax = 500e5;
+    double temperatureMin = 250.0; //!< [K], the 1/T axis
+    double temperatureMax = 700.0;
+    //! Boundary cells: single-phase vertices next to two-phase ones also
+    //! store a negative flash, see PTFlashTable.
+    bool negativeFlash = true;
+    //! Boundary cells: a state whose interpolated split stays outside
+    //! [0, 1] when every ln K is off by this much is single-phase without a
+    //! stability test (not in the exact mode).
+    double margin = 0.05;
+    //! Approximate mode: the largest |ln(f_L / f_V)| a two-phase answer may
+    //! have; above it the split is converged from there. Zero: no test.
+    double acceptance = 0.0;
+    //! Interpolate on the d + 1 vertices of the Kuhn simplex of a state
+    //! instead of the 2^d vertices of its cell; by default from d = 5
+    //! (four components) on, where a cell has 32 or more vertices.
+    enum class Interpolation { Automatic, Multilinear, Simplex };
+    Interpolation interpolation = Interpolation::Automatic;
+    //! A P-T flash with a split from an earlier flash (0 < L < 1) starts
+    //! from its own ratios; with this, from the table too.
+    bool warmStartFromTable = false;
     //! Report what the options did on stderr.
     bool printStatistics = false;
 
@@ -64,6 +105,36 @@ struct PTFlashApproximations
             return value ? std::string(value) : std::string();
         };
         settings.stabilityBypass = read("OPM_FLASH_BYPASS") == "1";
+        const std::string table = read("OPM_FLASH_OBL");
+        if (table == "exact") {
+            settings.table = PTFlashTableMode::Exact;
+        }
+        else if (table == "skip") {
+            settings.table = PTFlashTableMode::Skip;
+        }
+        else if (table == "approx") {
+            settings.table = PTFlashTableMode::Approximate;
+        }
+        if (const std::string n = read("OPM_FLASH_OBL_N"); !n.empty()) {
+            settings.intervals = std::max(1, std::atoi(n.c_str()));
+        }
+        const std::string interpolation = read("OPM_FLASH_OBL_INTERP");
+        if (interpolation == "simplex") {
+            settings.interpolation = Interpolation::Simplex;
+        }
+        else if (interpolation == "multilinear") {
+            settings.interpolation = Interpolation::Multilinear;
+        }
+        if (const std::string acceptance = read("OPM_FLASH_OBL_ACCEPT"); !acceptance.empty()) {
+            settings.acceptance = std::atof(acceptance.c_str());
+        }
+        if (const std::string negative = read("OPM_FLASH_OBL_NEGATIVE"); !negative.empty()) {
+            settings.negativeFlash = negative == "1";
+        }
+        if (const std::string margin = read("OPM_FLASH_OBL_MARGIN"); !margin.empty()) {
+            settings.margin = std::atof(margin.c_str());
+        }
+        settings.warmStartFromTable = read("OPM_FLASH_OBL_WARM") == "1";
         settings.printStatistics = read("OPM_FLASH_APPROX_STATS") == "1";
         return settings;
     }
