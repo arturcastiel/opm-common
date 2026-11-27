@@ -1371,7 +1371,10 @@ protected:
      * Where the fluid system gives the composition derivatives of its
      * fugacity coefficients and the start is a split, the Gibbs-energy
      * Newton of gibbsNewtonComposition_() in N unknowns solves the same
-     * equations; otherwise:
+     * equations. Near a critical point it can end on coincident phases,
+     * which also solve them; the Newton below then gets a second try from
+     * the same ratios, and where that fails the coincident phases go to the
+     * caller, which classifies them. Otherwise:
      *
      * The unknowns are \f$(\mathbf x, \mathbf y, L)\f$ and the residuals,
      * assembled by assembleNewton_(), are the component balances, equal
@@ -1394,7 +1397,8 @@ protected:
                                    const ComponentVector& z,
                                    const Scalar tolerance,
                                    const unsigned eosRegionIdx,
-                                   int verbosity) -> NewtonJacobian
+                                   int verbosity,
+                                   const bool gibbs = true) -> NewtonJacobian
     {
         constexpr std::size_t num_equations = numMisciblePhases * numMiscibleComponents + 1;
         constexpr std::size_t num_unknowns = numMisciblePhases * numMiscibleComponents + 1;
@@ -1405,8 +1409,35 @@ protected:
         // composition derivatives and the start is a split.
         if constexpr (hasFugacityDerivatives_
                       && std::is_same_v<typename FlashFluidState::ValueType, Scalar>) {
-            if (auto gibbs_jacobian = gibbsNewtonComposition_(
-                    K, L, fluid_state, z, tolerance, eosRegionIdx, verbosity)) {
+            const ComponentVector start_K = K;
+            const auto start_L = L;
+            auto gibbs_jacobian = gibbs ? gibbsNewtonComposition_(K, L, fluid_state, z, tolerance,
+                                                                  eosRegionIdx, verbosity)
+                                        : std::optional<NewtonJacobian>{};
+            if (gibbs_jacobian) {
+                if (!phasesCoincide_(fluid_state)) {
+                    return *std::move(gibbs_jacobian);
+                }
+                if (verbosity >= 1) {
+                    OpmLog::debug(" The Gibbs-energy Newton converged to coincident phases; "
+                                  "Newton in (x, y, L) restarts from the same ratios.");
+                }
+                const auto gibbs_K = K;
+                const auto gibbs_L = L;
+                const auto gibbs_state = fluid_state;
+                K = start_K;
+                L = start_L;
+                try {
+                    return newtonComposition_(K, L, fluid_state, z, tolerance, eosRegionIdx,
+                                              verbosity, /*gibbs=*/false);
+                }
+                catch (const NumericalProblem&) {
+                }
+                catch (const Dune::FMatrixError&) {
+                }
+                K = gibbs_K;
+                L = gibbs_L;
+                fluid_state = gibbs_state;
                 return *std::move(gibbs_jacobian);
             }
         }
