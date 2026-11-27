@@ -460,14 +460,23 @@ protected:
         const Scalar p = decay<Scalar>(fluidState.pressure(phaseIdx));
         const Scalar RT_p = Constants<Scalar>::R * T / p;
 
-        for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
-            // A component without a shift adds nothing.
-            if (FluidSystem::volumeShift(compIdx, eosRegionIdx_) == 0) {
-                continue;
+        // The coefficients the phase's parameters read with its pure parameters.
+        const auto computeShift = [&](const auto& params) {
+            for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
+                const auto componentShift = params.volumeShift(compIdx);
+                // A component without a shift adds nothing.
+                if (componentShift == 0) {
+                    continue;
+                }
+                const Scalar b = decay<Scalar>(params.Bi(compIdx)) * RT_p;
+                shift += decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx))
+                       * componentShift * b;
             }
-            const Scalar b = decay<Scalar>(Bi(phaseIdx, compIdx)) * RT_p;
-            shift += decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx))
-                   * FluidSystem::volumeShift(compIdx, eosRegionIdx_) * b;
+        };
+        if (phaseIdx == oilPhaseIdx) {
+            computeShift(oilPhaseParams_);
+        } else {
+            computeShift(gasPhaseParams_);
         }
         return shift;
     }
