@@ -128,15 +128,6 @@ class PTFlash
     // the Hessian: none, then firstHessianShift times powers of ten.
     static constexpr Scalar firstHessianShift = 1e-4;
     static constexpr int maxHessianShifts = 8;
-    // The hand-over from successive substitution to Newton in the hybrid
-    // method. Substitution continues while its observed convergence rate
-    // predicts convergence within maxPredictedSubstitutionSteps more steps,
-    // up to maxHybridSubstitutionSteps: a substitution step costs a fraction
-    // of a Newton step. Otherwise Newton takes over after
-    // substitutionStepsBeforeNewton steps.
-    static constexpr int substitutionStepsBeforeNewton = 5;
-    static constexpr int maxHybridSubstitutionSteps = 20;
-    static constexpr Scalar maxPredictedSubstitutionSteps = 8;
     // Newton on the two-phase split that has not halved its residual for
     // newtonMaxStepsWithoutProgress steps is not converging to the root it
     // started near: it wanders, or stalls on a local minimum of the residual
@@ -3009,7 +3000,7 @@ protected:
         // Limit conditioning passes before Newton; standalone substitution runs
         // longer. A warm start without a split near its ratios only ends at
         // the limit, so the extrapolation keeps it.
-        const int max_iterations = run_newton_afterwards ? maxHybridSubstitutionSteps : 100;
+        const int max_iterations = run_newton_afterwards ? 5 : 100;
 
         // Print initial guess
         if (verbosity >= 1) {
@@ -3036,7 +3027,6 @@ protected:
             }
         }
         std::string rejection;
-        Scalar previous_residual = 0.;
         // The last three plain steps in ln K, newest first, and the plain
         // point to return to when an extrapolation does not lower the Gibbs
         // energy.
@@ -3171,24 +3161,6 @@ protected:
                     plain_steps = split_is_interior ? plain_steps + 1 : 0;
                 }
                 K = next_K;
-
-                // The hand-over to Newton, see substitutionStepsBeforeNewton.
-                if (run_newton_afterwards) {
-                    const Scalar residual = Opm::getValue(substitution_residual.two_norm());
-                    // The prediction decides from substitutionStepsBeforeNewton
-                    // steps on; before, its logarithms are not needed.
-                    if (iteration + 1 >= substitutionStepsBeforeNewton) {
-                        const Scalar rate
-                            = iteration > 0 ? residual / previous_residual : Scalar{1.};
-                        const Scalar predicted_steps = rate > 0. && rate < 1.
-                            ? std::log(flash_tolerance / residual) / std::log(rate)
-                            : std::numeric_limits<Scalar>::infinity();
-                        if (!(predicted_steps <= maxPredictedSubstitutionSteps)) {
-                            break;
-                        }
-                    }
-                    previous_residual = residual;
-                }
                 ComponentVector extrapolation;
                 if (extrapolate && split_is_interior
                     && plain_steps >= substitutionAccelerationInterval
