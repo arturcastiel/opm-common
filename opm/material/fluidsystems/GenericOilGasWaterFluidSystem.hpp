@@ -674,10 +674,14 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                 fluidState, paramCache, phaseIdx, fugCoeffs, lnPhiDerivatives,
                 lnPhiPressureDerivatives);
             for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                // Without a shift the factor is exp(-0) = 1.
                 const Scalar shift = volumeShift(compIdx, paramCache.eosRegionIndex());
+                if (shift == 0.0) {
+                    continue;
+                }
                 const auto translation = exp(-shift * paramCache.Bi(phaseIdx, compIdx));
                 fugCoeffs[compIdx] = fugCoeffs[compIdx] * translation;
-                if (lnPhiPressureDerivatives != nullptr && shift != 0.0) {
+                if (lnPhiPressureDerivatives != nullptr) {
                     (*lnPhiPressureDerivatives)[compIdx]
                         -= shift * paramCache.Bi(phaseIdx, compIdx) / fluidState.pressure(phaseIdx);
                 }
