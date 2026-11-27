@@ -1456,6 +1456,14 @@ protected:
                 feed_gibbs_energy = gibbs_energy;
                 tangent_plane = plane;
             }
+            // Where the cubic has one root above the covolume the vapour
+            // label takes the liquid's root: its evaluation would repeat this one.
+            if (phaseIdx == oilPhaseIdx
+                && CubicEOS::computeMolarVolume(feed_state, param_cache, oilPhaseIdx,
+                                                /*isGasPhase=*/true)
+                    == param_cache.molarVolume(oilPhaseIdx)) {
+                break;
+            }
         }
 
         FlashFluidState split_state = fluid_state;
