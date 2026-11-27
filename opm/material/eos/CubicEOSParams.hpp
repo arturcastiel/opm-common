@@ -102,6 +102,11 @@ public:
                          Ai_, Bi_, aCache_, translation_);
         }
 
+        // The SSHIFT coefficients of the region, read once with the parameters.
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            volumeShift_[compIdx] = FluidSystem::volumeShift(compIdx, eosRegionIdx_);
+        }
+
         pureTemperature_ = temperature;
         purePressure_ = pressure;
         pureUpToDate_ = true;
@@ -137,6 +142,7 @@ public:
         Bi_ = other.Bi_;
         aCache_ = other.aCache_;
         translation_ = other.translation_;
+        volumeShift_ = other.volumeShift_;
         pureTemperature_ = other.pureTemperature_;
         purePressure_ = other.purePressure_;
         pureUpToDate_ = true;
@@ -220,6 +226,15 @@ public:
         return translation_[compIdx];
     }
 
+    /*!
+     * \brief The SSHIFT coefficient \f$s_i\f$ of a component in the EOS
+     *        region, as of the last updatePure().
+     */
+    auto volumeShift(unsigned compIdx) const
+    {
+        return volumeShift_[compIdx];
+    }
+
     Scalar Ai(unsigned compIdx) const
     {
         return Ai_[compIdx];
@@ -287,6 +302,8 @@ protected:
     Scalar B_;
     std::array<std::array<Scalar, numComponents>, numComponents> aCache_;
     std::array<Scalar, numComponents> translation_;
+    std::array<std::remove_cvref_t<decltype(FluidSystem::volumeShift(0u, 0u))>, numComponents>
+        volumeShift_{};
 
     EOSType EosType_;
     unsigned eosRegionIdx_{0};
