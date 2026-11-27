@@ -1129,7 +1129,6 @@ protected:
         using ParamCache = typename FluidSystem::template ParameterCache<FlashEval>;
 
         FlashFluidState trial_state = fluid_state;
-        FlashFluidState reference_state = fluid_state;
         const int trial_phase_idx
             = is_vapour_trial ? static_cast<int>(gasPhaseIdx) : static_cast<int>(oilPhaseIdx);
         // Stability is a property of the mixture at its own pressure. A trial
@@ -1146,18 +1145,21 @@ protected:
             }
         }
 
-        // The reference state is the feed: its fugacities do not change while
-        // the trial phase grows, so they are evaluated once.
+        // The reference state is the feed: its fugacities p phi_i z_i do not
+        // change while the trial phase grows, so they are evaluated once, in
+        // the reference phase of the trial state before the trial takes over.
         for (int compIdx=0; compIdx<numComponents; ++compIdx){
-            reference_state.setMoleFraction(reference_phase_idx, compIdx, z[compIdx]);
+            trial_state.setMoleFraction(reference_phase_idx, compIdx, z[compIdx]);
         }
         ParamCache reference_param_cache(eosRegionIdx);
-        reference_param_cache.updatePhase(reference_state, reference_phase_idx);
+        reference_param_cache.updatePhase(trial_state, reference_phase_idx);
+        ComponentVector reference_fugacities;
         for (int compIdx=0; compIdx<numComponents; ++compIdx){
             const auto reference_fugacity_coefficient = CubicEOS::computeFugacityCoefficient(
-                reference_state, reference_param_cache, reference_phase_idx, compIdx);
-            reference_state.setFugacityCoefficient(
+                trial_state, reference_param_cache, reference_phase_idx, compIdx);
+            trial_state.setFugacityCoefficient(
                 reference_phase_idx, compIdx, reference_fugacity_coefficient);
+            reference_fugacities[compIdx] = trial_state.fugacity(reference_phase_idx, compIdx);
         }
 
         // Setup output
@@ -1218,8 +1220,7 @@ protected:
                     continue;
                 }
                 const auto trial_fugacity = trial_state.fugacity(trial_phase_idx, compIdx);
-                const auto reference_fugacity
-                    = reference_state.fugacity(reference_phase_idx, compIdx);
+                const auto& reference_fugacity = reference_fugacities[compIdx];
                 substitution_factor[compIdx] = is_vapour_trial
                     ? reference_fugacity / trial_fugacity / trial_sum
                     : trial_fugacity / reference_fugacity * trial_sum;
