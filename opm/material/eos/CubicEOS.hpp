@@ -29,10 +29,12 @@
 #include <opm/material/Constants.hpp>
 #include <opm/material/common/PolynomialUtils.hpp>
 #include <opm/material/common/Valgrind.hpp>
+#include <opm/material/densead/Evaluation.hpp>
 
 #include <fmt/format.h>
 
 #include <cmath>
+#include <type_traits>
 
 namespace Opm
 {
@@ -158,29 +160,10 @@ public:
         // root of cubic equation
         Evaluation Vm = 0;
         Valgrind::SetUndefined(Vm);
-        Evaluation Z[3] = {0.0, 0.0, 0.0};
-        // Only the root of the phase is computed: the largest for the vapour,
-        // the smallest for the liquid unless it is at or below the covolume.
-        int numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, isGasPhase);
-        if (numSol == 3 && !isGasPhase && !(Z[0] > B)) {
-            numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, /*largest=*/true);
-        }
+        const Evaluation root = phaseRootWithDerivatives_(a1, a2, a3, a4, B, isGasPhase);
 
         // pick correct root
         const Evaluation RT_p = R * T / p;
-        // cubicRoots() returns one or three roots; with one, both phase
-        // labels use it.
-        Evaluation root = Z[0];
-        if (numSol == 3) {
-            // the EOS has three intersections with the pressure,
-            // i.e. the molar volume of gas is the largest one and the
-            // molar volume of liquid is the smallest one above the covolume.
-            // A root at or below B is not a phase: its volume is unphysical
-            // and ln(Z - B) is undefined. The cubic is -(1 + m1)(1 + m2) B^2 < 0
-            // at Z = B, so either all three roots exceed B or only Z[2] does;
-            // the middle root, which is unstable, is never taken.
-            root = (isGasPhase || !(Z[0] > B)) ? Z[2] : Z[0];
-        }
         Vm = max(minMolarVolume, root * RT_p);
 
         Valgrind::CheckDefined(Vm);
@@ -204,6 +187,79 @@ public:
     }
 
 private:
+    /*!
+     * \brief The root of the EOS cubic that belongs to the phase.
+     *
+     * With three real roots the largest belongs to the vapour and the
+     * smallest one above the covolume \f$B\f$ to the liquid; with one root
+     * both phases share it. A root at or below B is not a phase: its volume
+     * is unphysical and ln(Z - B) is undefined. The cubic is
+     * -(1 + m1)(1 + m2) B^2 < 0 at Z = B, so either all three roots exceed B
+     * or only the largest does; the middle root, which is unstable, is never
+     * taken.
+     */
+    template <class Evaluation>
+    static Evaluation phaseRoot_(const Evaluation& a1,
+                                 const Evaluation& a2,
+                                 const Evaluation& a3,
+                                 const Evaluation& a4,
+                                 const Evaluation& B,
+                                 const bool isGasPhase)
+    {
+        Evaluation Z[3] = {0.0, 0.0, 0.0};
+        // Only the root of the phase is computed: the largest for the vapour,
+        // the smallest for the liquid unless it is at or below the covolume.
+        int numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, isGasPhase);
+        if (numSol == 3 && !isGasPhase && !(Z[0] > B)) {
+            numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, /*largest=*/true);
+        }
+        // cubicRoots() returns one or three roots; with one, both phase
+        // labels use it.
+        if (numSol == 3) {
+            return (isGasPhase || !(Z[0] > B)) ? Z[2] : Z[0];
+        }
+        return Z[0];
+    }
+
+    /*!
+     * \brief phaseRoot_() with the derivatives of the root from the cubic.
+     *
+     * The root is found without derivatives, on an evaluation with a single
+     * derivative that stays zero: its operations give the value the closed
+     * form on the full evaluations gives, to the last bit. Its derivatives
+     * follow from the implicit function theorem: \f$F(Z) = Z^3 + a_2 Z^2 +
+     * a_3 Z + a_4 = 0\f$ gives \f$dZ = -(Z^2\,da_2 + Z\,da_3 + da_4) /
+     * F'(Z)\f$, the derivatives of the closed-form root to round-off, without
+     * carrying them through its roots and trigonometric functions. At a
+     * double root, where \f$F'(Z) = 0\f$, the closed form decides.
+     */
+    template <class Evaluation>
+    static Evaluation phaseRootWithDerivatives_(const Evaluation& a1,
+                                                const Evaluation& a2,
+                                                const Evaluation& a3,
+                                                const Evaluation& a4,
+                                                const Evaluation& B,
+                                                const bool isGasPhase)
+    {
+        if constexpr (std::is_floating_point_v<Evaluation>) {
+            return phaseRoot_(a1, a2, a3, a4, B, isGasPhase);
+        }
+        else {
+            using Value = std::remove_cvref_t<decltype(scalarValue(a1))>;
+            using ValueEval = DenseAd::Evaluation<Value, 1>;
+            const Value root = phaseRoot_(ValueEval(scalarValue(a1)), ValueEval(scalarValue(a2)),
+                                          ValueEval(scalarValue(a3)), ValueEval(scalarValue(a4)),
+                                          ValueEval(scalarValue(B)), isGasPhase).value();
+            const Value slope = (3 * root + 2 * scalarValue(a2)) * root + scalarValue(a3);
+            if (scalarValue(a1) != 1.0 || !(slope != 0.0) || !std::isfinite(slope)) {
+                return phaseRoot_(a1, a2, a3, a4, B, isGasPhase);
+            }
+            Evaluation Z = (root * root * a2 + root * a3 + a4) * (-1 / slope);
+            Z.setValue(root);
+            return Z;
+        }
+    }
+
     //! The terms of \f$\ln \phi_i\f$ shared by all components of a phase.
     template <class LhsEval>
     struct PhaseFugacityTerms
