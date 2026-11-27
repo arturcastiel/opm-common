@@ -147,7 +147,7 @@ public:
             if (PTFlashApproximations::get().isatTolerance > 0.
                 && scalar_state.pressure(oilPhaseIdx) == scalar_state.pressure(gasPhaseIdx)) {
                 isat_query = isatQuery_(scalar_state);
-                if (isatRetrieve_(*isat_query, scalar_state, fluid_state, verbosity)) {
+                if (isatRetrieve_(*isat_query, scalar_state, fluid_state, eosRegionIdx, verbosity)) {
                     return false;
                 }
             }
@@ -556,6 +556,8 @@ protected:
     {
         std::vector<IsatRecord> records;
         std::unordered_map<std::uint64_t, std::vector<std::uint32_t>> cells;
+        //! The fluid and region of the records, see PTFlashTable::fingerprint().
+        std::uint64_t fingerprint = 0;
         long queries = 0;
         long retrieved = 0;
         long grown = 0;
@@ -639,6 +641,38 @@ protected:
     }
 
     /*!
+     * \brief The answer a record predicts at a query: Rachford-Rice on the
+     *        linear prediction of ln K at the query's composition.
+     *
+     * \return false where that has no interior root
+     */
+    template <class FlashFluidStateScalar>
+    static bool isatAnswer_(const IsatRecord& record, const IsatQuery& query,
+                            FlashFluidStateScalar& answer)
+    {
+        using ScalarVector = Dune::FieldVector<Scalar, numComponents>;
+        const auto ln_K = isatPrediction_(record, query);
+        ScalarVector K, z;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            K[compIdx] = std::exp(ln_K[compIdx]);
+            z[compIdx] = answer.moleFraction(compIdx);
+        }
+        Scalar L = 0.;
+        try {
+            L = RachfordRice::solve(K, z, 0);
+        }
+        catch (const NumericalProblem&) {
+            return false;
+        }
+        if (!(L > 0. && L < 1.)) {
+            return false;
+        }
+        computeLiquidVapor_(answer, L, K, z);
+        answer.setLvalue(L);
+        return true;
+    }
+
+    /*!
      * \brief The caller's phase compositions and liquid fraction with their
      *        derivatives from the sensitivities S = (dF/du)^-1 dF/ds of
      *        s = (p_o, p_g, T, z): du/ds = -S composed with the caller's
@@ -704,10 +738,18 @@ protected:
     static bool isatRetrieve_(IsatQuery& query,
                               const FlashFluidStateScalar& scalar_state,
                               FluidState& fluid_state,
+                              const unsigned eosRegionIdx,
                               const int verbosity)
     {
         auto& table = isatTable_();
         ++table.queries;
+        // Records hold for one fluid and EOS region: another empties the table.
+        const std::uint64_t fingerprint = FlashTable::fingerprint(eosRegionIdx);
+        if (fingerprint != table.fingerprint) {
+            table.records.clear();
+            table.cells.clear();
+            table.fingerprint = fingerprint;
+        }
         Scalar nearest_distance = std::numeric_limits<Scalar>::infinity();
         for (int neighbour = 0; neighbour < 9; ++neighbour) {
         const auto cell = table.cells.find(isatCellKey_(query.cell[0] + neighbour / 3 - 1,
@@ -726,26 +768,10 @@ protected:
                 }
             }
             if (distance <= 1.) {
-                using ScalarVector = Dune::FieldVector<Scalar, numComponents>;
-                const auto ln_K = isatPrediction_(record, query);
-                ScalarVector K, z;
-                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    K[compIdx] = std::exp(ln_K[compIdx]);
-                    z[compIdx] = scalar_state.moleFraction(compIdx);
-                }
-                Scalar L = 0.;
-                try {
-                    L = RachfordRice::solve(K, z, verbosity);
-                }
-                catch (const NumericalProblem&) {
-                    continue;
-                }
-                if (!(L > 0. && L < 1.)) {
-                    continue;
-                }
                 FlashFluidStateScalar answer = scalar_state;
-                computeLiquidVapor_(answer, L, K, z);
-                answer.setLvalue(L);
+                if (!isatAnswer_(record, query, answer)) {
+                    continue;
+                }
                 isatApply_(record.sensitivity, answer, fluid_state);
                 ++table.retrieved;
                 OPM_FLASH_COUNT(cacheHits);
@@ -763,9 +789,12 @@ protected:
     /*!
      * \brief ISAT, after a two-phase flash of a query it could not answer:
      *        the derivatives of the answer, then either the trust region of
-     *        the nearest record grows to hold the query, where its
-     *        prediction of ln K is within the tolerance, or the answer
-     *        becomes a record.
+     *        the nearest record grows to hold the query, where the answer it
+     *        predicts there (L, x and y) is within the tolerance of the
+     *        flash's, or the answer becomes a record.
+     *
+     * The test is on the answer, not on ln K: near a critical point, with K
+     * close to one, a small error of ln K is a large error of L.
      */
     template <class FlashFluidStateScalar, class FluidState>
     static void isatRecord_(const IsatQuery& query,
@@ -791,10 +820,16 @@ protected:
         auto& table = isatTable_();
         if (query.nearest >= 0) {
             IsatRecord& record = table.records[query.nearest];
-            const auto predicted = isatPrediction_(record, query);
-            Scalar error = 0.;
-            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                error = std::max(error, std::abs(predicted[compIdx] - ln_K[compIdx]));
+            FlashFluidStateScalar predicted = scalar_state;
+            Scalar error = std::numeric_limits<Scalar>::infinity();
+            if (isatAnswer_(record, query, predicted)) {
+                error = std::abs(predicted.L() - scalar_state.L());
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    for (const int phaseIdx : {static_cast<int>(oilPhaseIdx), static_cast<int>(gasPhaseIdx)}) {
+                        error = std::max(error, std::abs(predicted.moleFraction(phaseIdx, compIdx)
+                                                         - scalar_state.moleFraction(phaseIdx, compIdx)));
+                    }
+                }
             }
             if (error <= settings.isatTolerance) {
                 for (int axis = 0; axis < numIsatAxes; ++axis) {

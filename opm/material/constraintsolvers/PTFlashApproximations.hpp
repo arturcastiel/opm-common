@@ -55,7 +55,7 @@ enum class PTFlashTableMode {
  * | OPM_FLASH_OBL_WARM | 0, 1 | 0 | a split from an earlier flash also starts from the table |
  * | OPM_FLASH_OBL_ACCEPT | tolerance | 0 | approx: largest |ln(f_L/f_V)| of an interpolated split |
  * | OPM_FLASH_OBL_INTERP | multilinear, simplex | by size | interpolation; simplex from four components |
- * | OPM_FLASH_ISAT | tolerance | 0 (off) | in-situ adaptive tabulation of two-phase answers, see PTFlash::solve() |
+ * | OPM_FLASH_ISAT | tolerance | 0 (off) | in-situ adaptive tabulation of two-phase answers (error of L, x, y), see PTFlash::solve() |
  * | OPM_FLASH_ISAT_R0 | fraction | 0.1 | ISAT: initial trust region, a fraction of the index cell |
  * | OPM_FLASH_APPROX_STATS | 0, 1 | 0 | what the options did, on stderr at exit |
  */
@@ -91,7 +91,7 @@ struct PTFlashApproximations
     //! from its own ratios; with this, from the table too.
     bool warmStartFromTable = false;
     //! In-situ adaptive tabulation (Pope 1997) of two-phase answers: the
-    //! largest |ln K| error of a linear prediction that grows a record's
+    //! largest error of L, x and y of a prediction that grows a record's
     //! trust region; zero: off.
     double isatTolerance = 0.0;
     //! ISAT: the initial half-widths of a record's trust region, as a
