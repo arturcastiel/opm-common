@@ -150,9 +150,10 @@ protected:
 
         scalar_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
 
-        const auto [is_single_phase, newton_jacobian, keeps_trial_ratios]
+        bool keeps_trial_ratios = false;
+        const auto [is_single_phase, newton_jacobian]
             = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity,
-                           predicted_start);
+                           predicted_start, &keeps_trial_ratios);
 
         // Transfer the converged values before reconstructing their derivatives.
         for (int compIdx=0; compIdx<numComponents; ++compIdx){
@@ -309,9 +310,6 @@ protected:
     {
         bool single_phase;
         std::optional<NewtonJacobian> newton_jacobian;
-        //! A single phase whose K are the ratios of its stability trial
-        //! closest to splitting, see phaseStabilityTest_().
-        bool keeps_trial_ratios = false;
     };
 
     /*!
@@ -423,14 +421,17 @@ protected:
     }
 
     //! flash_solve_scalar(), also returning the composition Jacobian when
-    //! Newton finished the split.
+    //! Newton finished the split, and into \p keeps_trial_ratios whether a
+    //! single phase's K are the ratios of its stability trial closest to
+    //! splitting (see phaseStabilityTest_()).
     template <typename FluidState>
     static ScalarFlashResult flashScalar_(FluidState& fluid_state,
                                           PTFlashMethod twoPhaseMethod,
                                           const Scalar flash_tolerance,
                                           const unsigned eosRegionIdx,
                                           const int verbosity,
-                                          const bool predicted_start = false)
+                                          const bool predicted_start = false,
+                                          bool* keeps_trial_ratios = nullptr)
     {
         std::optional<NewtonJacobian> newton_jacobian;
         // States without a physical two-phase fraction require stability
@@ -619,7 +620,10 @@ protected:
             }
         }
         fluid_state.setLvalue(L_scalar);
-        return {is_single_phase, newton_jacobian, is_single_phase && trial_ratios.has_value()};
+        if (keeps_trial_ratios) {
+            *keeps_trial_ratios = is_single_phase && trial_ratios.has_value();
+        }
+        return {is_single_phase, newton_jacobian};
     }
 
     //! \brief Li's pseudo-critical temperature, the critical temperatures
