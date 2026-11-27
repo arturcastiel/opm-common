@@ -237,14 +237,14 @@ BOOST_AUTO_TEST_CASE(SolveReturnsConvergedRatios)
         fs.setTemperature(temperature);
         for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
             fs.setMoleFraction(compIdx, z[compIdx]);
-            fs.setKvalue(compIdx, fs.wilsonK_(compIdx));
+            fs.setKvalue(compIdx, fs.wilsonK_(compIdx, /*eosRegionIdx=*/0));
         }
         fs.setLvalue(-1.0);
         return fs;
     };
 
     auto twoPhase = makeColdState(40.e5, 470.0);
-    BOOST_REQUIRE(!PtFlash::solve(twoPhase, PTFlashMethod::SsiNewton, flashTolerance, EOSType::PR));
+    BOOST_REQUIRE(!PtFlash::solve(twoPhase, PTFlashMethod::SsiNewton, flashTolerance, /*eosRegionIdx=*/0));
     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
         BOOST_CHECK_CLOSE(Opm::getValue(twoPhase.K(compIdx)),
                           Opm::getValue(twoPhase.moleFraction(FluidSystem::gasPhaseIdx, compIdx)
@@ -252,7 +252,7 @@ BOOST_AUTO_TEST_CASE(SolveReturnsConvergedRatios)
                           1e-10);
     }
     auto warm = twoPhase;
-    BOOST_REQUIRE(!PtFlash::solve(warm, PTFlashMethod::SsiNewton, flashTolerance, EOSType::PR));
+    BOOST_REQUIRE(!PtFlash::solve(warm, PTFlashMethod::SsiNewton, flashTolerance, /*eosRegionIdx=*/0));
     BOOST_CHECK_SMALL(Opm::getValue(warm.L() - twoPhase.L()), 1e-7);
 
     auto singlePhase = makeColdState(970.e5, 400.0);
@@ -261,7 +261,7 @@ BOOST_AUTO_TEST_CASE(SolveReturnsConvergedRatios)
         incoming[compIdx] = Opm::getValue(singlePhase.K(compIdx));
     }
     BOOST_REQUIRE(
-        PtFlash::solve(singlePhase, PTFlashMethod::SsiNewton, flashTolerance, EOSType::PR));
+        PtFlash::solve(singlePhase, PTFlashMethod::SsiNewton, flashTolerance, /*eosRegionIdx=*/0));
     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
         BOOST_CHECK_EQUAL(Opm::getValue(singlePhase.K(compIdx)), incoming[compIdx]);
     }
@@ -280,12 +280,12 @@ BOOST_AUTO_TEST_CASE(SolveKeepsRatiosOfAbsentComponents)
             fs.setMoleFraction(1, 0.5);
             fs.setMoleFraction(2, 0.5);
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                fs.setKvalue(compIdx, fs.wilsonK_(compIdx));
+                fs.setKvalue(compIdx, fs.wilsonK_(compIdx, /*eosRegionIdx=*/0));
             }
             fs.setLvalue(-1.0);
             const Scalar incoming = Opm::getValue(fs.K(0));
 
-            BOOST_REQUIRE(!PtFlash::solve(fs, method, flashTolerance, EOSType::PR));
+            BOOST_REQUIRE(!PtFlash::solve(fs, method, flashTolerance, /*eosRegionIdx=*/0));
             BOOST_CHECK_EQUAL(Opm::getValue(fs.K(0)), incoming);
         }
     }
