@@ -31,11 +31,13 @@
  *        Jacobian at the converged state, so the derivative pass takes it
  *        from there instead of assembling it again.
  *
- *        The tests check that the reused Jacobian is exactly the composition
- *        Jacobian at that state, that the derivatives agree to round-off with
- *        those the derivative pass assembles itself (from the analytic
- *        composition derivatives of ln phi where the fluid system gives them),
- *        and that a Jacobian from any other state is not used:
+ *        The tests check that the reused Jacobian is the composition Jacobian
+ *        at that state (to the last bit the analytic one Newton iterates with
+ *        where the fluid system gives the composition derivatives of ln phi,
+ *        to round-off that of automatic differentiation), that the
+ *        derivatives agree to round-off with those the derivative pass
+ *        assembles itself, and that a Jacobian from any other state is not
+ *        used:
  *        after the phases are swapped into the other slots, or after the state
  *        moved by one unit in the last place.
  */
@@ -84,6 +86,7 @@ class ExposedPtFlash : public Opm::PTFlash<Scalar, FluidSystem>
 
 public:
     using Base::NewtonJacobian;
+    using Base::analyticCompositionJacobian_;
     using Base::compositionJacobian_;
     using Base::flashScalar_;
     using Base::jacobianState_;
@@ -157,13 +160,30 @@ FluidState withDerivatives(const ScalarFluidState& scalar,
     return fs;
 }
 
-// Equal to round-off: the reused Newton Jacobian comes from automatic
-// differentiation and the derivative pass assembles its own from the analytic
-// composition derivatives of ln phi, which agree to about 1e-14 but not bit
+// Equal to round-off: Jacobians from automatic differentiation and from the
+// analytic composition derivatives of ln phi agree to about 1e-14 but not bit
 // for bit.
 bool close(const Scalar a, const Scalar b)
 {
     return std::abs(a - b) <= 1e-12 * std::max({std::abs(a), std::abs(b), Scalar{1e-2}});
+}
+
+// Entry by entry to round-off of the largest entry of its row.
+template <class Matrix>
+bool closeMatrix(const Matrix& a, const Matrix& b)
+{
+    for (std::size_t row = 0; row < a.N(); ++row) {
+        Scalar scale = 0.0;
+        for (std::size_t col = 0; col < a.M(); ++col) {
+            scale = std::max({scale, std::abs(a[row][col]), std::abs(b[row][col])});
+        }
+        for (std::size_t col = 0; col < a.M(); ++col) {
+            if (std::abs(a[row][col] - b[row][col]) > 1e-12 * scale) {
+                return false;
+            }
+        }
+    }
+    return true;
 }
 
 bool closeEvaluation(const Evaluation& a, const Evaluation& b)
@@ -285,11 +305,17 @@ BOOST_AUTO_TEST_CASE(ReusedJacobianGivesTheSameDerivatives)
                         if (reusable) {
                             ++reused;
                             // The Newton Jacobian is the composition
-                            // Jacobian at this state, to the last bit.
+                            // Jacobian at this state: Newton iterates with
+                            // the analytic one, to the last bit, which is
+                            // that of automatic differentiation to round-off.
+                            const auto analytic
+                                = ExposedPtFlash::analyticCompositionJacobian_(result.scalar,
+                                                                               /*eosRegionIdx=*/0);
+                            BOOST_CHECK(result.newtonJacobian->jacobian == analytic);
                             const auto assembled
                                 = ExposedPtFlash::compositionJacobian_(result.scalar,
                                                                        /*eosRegionIdx=*/0);
-                            BOOST_CHECK(result.newtonJacobian->jacobian == assembled);
+                            BOOST_CHECK(closeMatrix(result.newtonJacobian->jacobian, assembled));
                         }
                         const auto reusing
                             = withDerivatives(result.scalar, result.state, result.newtonJacobian);
