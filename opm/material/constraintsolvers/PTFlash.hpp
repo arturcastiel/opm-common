@@ -99,6 +99,9 @@ class PTFlash
     // The least sum of ln^2 K of the trial ratios a single phase keeps for its
     // next stability test, far above the collapse onto the feed.
     static constexpr Scalar trialRatioMeasure = 1e-2;
+    // Below this sum of ln^2 K a split is close to critical, and a warm
+    // start does not predict from its derivatives.
+    static constexpr Scalar nearCriticalMeasure = 1e-2;
 
 public:
     /*!
@@ -191,7 +194,8 @@ public:
      * \f$L\f$ of that prediction, by Newton first, and checks it as any
      * warm start. The
      * prediction is not taken when it leaves the interior or changes a
-     * \f$\ln K_i\f$ by more than one; the flash then starts from the
+     * \f$\ln K_i\f$ by more than one, nor close to a critical point
+     * (\f$\sum_i \ln^2 K_i < 10^{-2}\f$); the flash then starts from the
      * previous K and L. A single-phase answer hands on its K and L.
      *
      * \return Whether the mixture is single-phase.
@@ -326,6 +330,11 @@ protected:
         Dune::FieldVector<Scalar, numComponents> previous_K;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             previous_K[compIdx] = Opm::getValue(previous.K(compIdx));
+        }
+        // Close to a critical point the derivatives grow without bound, and
+        // a step, or Newton from it, can cross to the mirror split.
+        if (!(trivialSolutionMeasure_(previous_K) >= nearCriticalMeasure)) {
+            return false;
         }
 
         // The state the flash depends on: the phase pressures, the
