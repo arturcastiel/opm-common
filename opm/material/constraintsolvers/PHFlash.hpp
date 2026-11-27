@@ -30,10 +30,19 @@
  *        enthalpy, find the temperature at which the flashed mixture has that
  *        enthalpy, and leave the state flashed at the solution.
  *
- * The isothermal flash (PTFlash) is reused unmodified. The temperature is
- * bracketed and refined by a bracketed false-position search on
+ * The isothermal flash (PTFlash) is reused unmodified. The search solves
  * r(T) = H(T) - hSpec, with the mixture enthalpy H of MixtureEnthalpy
- * (caloric or eos_departure model) or of a replacement provider.
+ * (caloric or eos_departure model) or of a replacement provider, in up to
+ * three stages. Each falls back to the next stage if it does not converge or
+ * if a flash at its solution misses the enthalpy tolerance:
+ *
+ *   1. With the built-in eos_departure model, a phase split carried by the
+ *      incoming state and the temperature are solved for together by
+ *      Newton's method, without an isothermal flash.
+ *   2. A safeguarded Newton iteration on T from the incoming temperature.
+ *   3. A bracket search, refined by false position.
+ *
+ * See PHFlash::solve() for the stages and their derivatives.
  *
  * Contract notes:
  * - The specified enthalpy is molar [J/mol] and has to be computed on the
@@ -73,15 +82,20 @@
 #include <opm/material/constraintsolvers/MixtureEnthalpy.hpp>
 #include <opm/material/constraintsolvers/PTFlash.hpp>
 #include <opm/material/constraintsolvers/PTFlashMethod.hpp>
+#include <opm/material/densead/Evaluation.hpp>
+#include <opm/material/fluidstates/CompositionalFluidState.hpp>
 
 #include <opm/common/OpmLog/OpmLog.hpp>
 
 #include <dune/common/fmatrix.hh>
+#include <dune/common/fvector.hh>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <type_traits>
@@ -116,31 +130,46 @@ struct PHFlashConfig {
     //! Search interval [K], further limited to the fit range of cpTable.
     Scalar tempMin = 270.0;
     Scalar tempMax = 460.0;
-    //! Temperature tolerance [K]: the search has converged when the bracket
-    //! is at most this wide. Also the resolution to which the boundary of a
-    //! temperature range that cannot be evaluated is located, and the
-    //! distance within which a root at that boundary is accepted.
+    //! Temperature tolerance [K]: the bracket search has converged when the
+    //! bracket is at most this wide, and a Newton iteration when its step in
+    //! T is. Also the resolution to which the boundary of a temperature range
+    //! that cannot be evaluated is located, and the distance within which a
+    //! root at that boundary is accepted.
     Scalar temperatureTolerance = 1e-6;
     //! Acceptance tolerance on the enthalpy residual |H(T) - hSpec| [J/mol],
     //! checked at the converged temperature. Where the enthalpy jumps, the
     //! bracket converges onto the jump although there is no root; this check
     //! reports that case as a failure.
     Scalar enthalpyTolerance = 1.0;
-    //! Limit on the root-search iterations; reaching it makes solve() return
-    //! false.
+    //! Iteration limit of each Newton iteration on T and of the bracket
+    //! search. A Newton stage that reaches it hands over to the next stage,
+    //! and the bracket search fails. The combined Newton iteration of stage 1
+    //! has a limit of its own.
     int maxIterations = 100;
     EnthalpyModel model = EnthalpyModel::caloric;
+    //! Run the Newton stages of PHFlash::solve() from the incoming
+    //! temperature and phase split before the bracket search. Off by default:
+    //! the bracket search alone reads only the pressure and the overall
+    //! composition of the incoming state.
+    bool newtonStart = true;
 };
 
 /*!
  * \brief The isenthalpic (P-H) flash: solves H(p, T, z) = hSpec for the
- *        temperature by a bracketed search over the isothermal flash, with
- *        the mixture-enthalpy model selected in the configuration.
+ *        temperature by a bracketed search over the isothermal flash,
+ *        optionally preceded by Newton's method from the incoming state,
+ *        with the mixture-enthalpy model selected in the configuration.
  *
  * EnthalpyCalc provides the enthalpy. A replacement needs a static
  * mixtureEnthalpy(fluidState, cpTable, eosRegionIdx, model) returning the molar
  * enthalpy [J/mol] of a flashed state, as MixtureEnthalpy does. A replacement
- * is always evaluated on a state flashed at the trial temperature.
+ * is evaluated on the caller's state flashed at a trial temperature, and gets
+ * the bracket search alone, whatever cfg.newtonStart, unless it declares
+ * static constexpr bool newtonStage = true. It then also takes part in the
+ * Newton stage on T, which evaluates it on a fluid-state type of its own and,
+ * for the slope, on copies of such a state moved slightly along the tangent
+ * of the phase split (see slopeAlongFlash()), where L can lie slightly
+ * outside [0, 1] and the mole fractions of a phase need not sum to one.
  */
 template <class Scalar, class FluidSystem,
           class EnthalpyCalc = MixtureEnthalpy<Scalar, FluidSystem>>
@@ -153,8 +182,42 @@ struct PHFlash {
      * \brief Solve H(p, T, z) = hSpec for T and flash the state at the
      *        solution.
      *
-     * \param[in,out] fluidState in: the pressure and the overall mole
-     *        fractions. Out, on success: the solution temperature, and the
+     * The stages run in this order. A stage's solution is accepted once the
+     * state flashed there meets cfg.enthalpyTolerance. Each stage falls back
+     * to the next if it does not converge or if its solution is not accepted.
+     *
+     *   1. With cfg.newtonStart and the built-in eos_departure model, Newton's
+     *      method from the incoming phase split (fromIncomingSplit()): on the
+     *      split and T together for two phases, on T with the enthalpy of the
+     *      phase for one, without an isothermal flash. The two-phase Jacobian
+     *      is by AD, with the temperature derivative of the residual enthalpy
+     *      as a central difference (MixtureEnthalpy::departurePhaseEnthalpy);
+     *      the single-phase slope is taken as in stage 2. Where the flash at
+     *      the solution does not confirm it, the stage runs once more from
+     *      the state that flash left.
+     *   2. With cfg.newtonStart and the built-in provider, or a replacement
+     *      that declares newtonStage, a safeguarded Newton iteration on T
+     *      from the incoming temperature (newton()), one isothermal flash per
+     *      iterate (none with the built-in caloric model, see below). dH/dT
+     *      is a central difference of H along the tangent of the phase split,
+     *      which the flash carries by AD (slopeAlongFlash()).
+     *   3. False position (illinois()) on the bracket that stage 2 found, or
+     *      else on one searched for over the interval (findBracket()).
+     *
+     * With the caloric model of the built-in provider, H does not depend on
+     * the split: stages 2 and 3 then evaluate it without a flash, and dH/dT
+     * is the heat capacity.
+     *
+     * \param[in,out] fluidState in: the pressure, the overall mole
+     *        fractions, and, with cfg.newtonStart, the temperature where
+     *        stages 1 and 2 start (moved to the nearer end of the search
+     *        interval if outside it, and replaced by its midpoint if not
+     *        finite). For stage 1, the liquid fraction and phase compositions
+     *        as PTFlash leaves them, only as a starting point. A two-phase
+     *        state with a zero mole fraction in either phase skips the stage,
+     *        as does a single-phase state whose two phases do not hold one
+     *        composition summing to one.
+     *        Out, on success: the solution temperature, and the
      *        liquid fraction and phase compositions of the state flashed
      *        there. On failure the state is left at the last trial and is not
      *        valid.
@@ -165,13 +228,14 @@ struct PHFlash {
      * \param eosRegionIdx reservoir EOS region of the isothermal flash and of
      *        the eos_departure enthalpy
      * \param verbosity verbosity of the isothermal flash; at 1 or more a
-     *        bracket found next to a temperature that cannot be evaluated is
-     *        logged
-     * \return true when the temperature search (findBracket, illinois)
-     *         converged and the residual |H(T) - hSpec| of the state flashed
-     *         at the solution is within cfg.enthalpyTolerance. false for an
-     *         all-zero cp table, a search interval that is empty after
-     *         limiting it to the cp fit range, a failed search, a failed
+     *        solution from the incoming phase split, a Newton stage that
+     *        hands over to the next stage, and a bracket found next to a
+     *        temperature that cannot be evaluated, are logged
+     * \return true when a stage converged and the residual |H(T) - hSpec| of
+     *         the state flashed at its solution is within
+     *         cfg.enthalpyTolerance.
+     *         false for an all-zero cp table, a search interval that is empty
+     *         after limiting it to the cp fit range, a failed search, a failed
      *         flash at the solution, or a final residual above the tolerance.
      *
      * \note A std::runtime_error or a Dune::FMatrixError from the isothermal
@@ -209,18 +273,46 @@ struct PHFlash {
             return false;
         }
 
+        // Newton's method starts from the incoming temperature; the bracket
+        // search alone does not read it.
+        const Scalar incoming = cfg.newtonStart ? getValue(fluidState.temperature(0))
+                                                : std::numeric_limits<Scalar>::quiet_NaN();
+        const Scalar start = std::isfinite(incoming) ? std::clamp(incoming, tLo, tHi)
+                                                     : Scalar(0.5) * (tLo + tHi);
+
         WarmStart warmStart(std::min(Scalar(0.1) * (tHi - tLo), Scalar(15.0)));
+        // The ratios of an incoming two-phase state seed the first flashes
+        // of the Newton stages, K only.
+        if (cfg.newtonStart) {
+            warmStart.storeIncoming(fluidState, start);
+        }
 
         auto residualAt = [&](const Scalar T) {
-            return flashedResidual(fluidState, T, hSpec, cfg, warmStart,
+            using ValueType = typename FluidState::ValueType;
+            return flashedResidual(fluidState, ValueType(T), hSpec, cfg, warmStart,
                                    twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
         };
 
         // With the caloric model of the built-in provider, H = sum_i z_i h_i(T)
         // does not depend on the phase split, and the search needs no flash.
-        constexpr bool builtInProvider =
-            std::is_same_v<EnthalpyCalc, MixtureEnthalpy<Scalar, FluidSystem>>;
+        // Its slope is sum_i z_i cp_i(T).
         const bool searchWithoutFlash = builtInProvider && cfg.model == EnthalpyModel::caloric;
+
+        auto caloricTrial = [&](const Scalar T) -> std::optional<SlopedTrial> {
+            Scalar h = 0.0;
+            Scalar cp = 0.0;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Scalar z = getValue(fluidState.moleFraction(compIdx));
+                h += z * cfg.cpTable[compIdx].enthalpyIntegral(T);
+                cp += z * cfg.cpTable[compIdx].heatCapacity(T);
+            }
+            const Scalar r = h - hSpec;
+            if (!std::isfinite(r)) {
+                return std::nullopt;
+            }
+            return SlopedTrial{Trial{T, r}, std::isfinite(cp) ? std::optional<Scalar>(cp)
+                                                              : std::nullopt};
+        };
 
         // r = H(T) - hSpec; empty where it cannot be evaluated at T or is not
         // finite.
@@ -228,31 +320,146 @@ struct PHFlash {
             if (!searchWithoutFlash) {
                 return residualAt(T);
             }
-            Scalar h = 0.0;
-            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                h += getValue(fluidState.moleFraction(compIdx))
-                     * cfg.cpTable[compIdx].enthalpyIntegral(T);
+            if (const auto trial = caloricTrial(T)) {
+                return trial->trial.residual;
             }
-            const Scalar r = h - hSpec;
-            if (!std::isfinite(r)) {
-                return std::nullopt;
-            }
-            return r;
+            return std::nullopt;
         };
 
-        const auto bracket = findBracket(evaluate, tLo, tHi, cfg, verbosity);
+        // Flash the state at the solution, and accept it only if the
+        // enthalpy matches there.
+        auto withinTolerance = [&](const std::optional<Scalar>& residual) {
+            return residual && std::abs(*residual) <= cfg.enthalpyTolerance;
+        };
+        auto acceptAt = [&](const Scalar T) { return withinTolerance(residualAt(T)); };
+        // The flash at the solution of the Newton stage on T takes the split
+        // of the trial it converged on, when that trial ran its stability
+        // test and lies within confirmedSplitWindow (see WarmStart).
+        auto acceptNewtonSolution = [&](const Scalar T) {
+            using ValueType = typename FluidState::ValueType;
+            return withinTolerance(flashedResidual(fluidState, ValueType(T), hSpec, cfg,
+                                                   warmStart, twoPhaseMethod, ptTolerance,
+                                                   eosRegionIdx, verbosity,
+                                                   SplitReuse::tested));
+        };
+
+        // Stage 1: a phase split carried by the incoming state is solved for
+        // together with the temperature, without an isothermal flash; one
+        // flash at the solution verifies it. A two-phase solution passes its
+        // split on to that flash (see WarmStart). Where that flash does not
+        // confirm it, the stage runs once more, from the state that flash left.
+        if constexpr (builtInProvider) {
+            if (cfg.newtonStart && cfg.model == EnthalpyModel::eos_departure) {
+                Scalar from = start;
+                for (int attempt = 0; attempt < 2; ++attempt) {
+                    const auto solution = fromIncomingSplit(fluidState, from, hSpec, tLo, tHi,
+                                                            cfg, ptTolerance, eosRegionIdx,
+                                                            verbosity);
+                    if (!solution) {
+                        break;
+                    }
+                    const Scalar temperature = solution->temperature;
+                    const bool twoPhase = solution->liquidFraction > 0.0
+                                          && solution->liquidFraction < 1.0;
+                    if (twoPhase) {
+                        warmStart.storeSplit(solution->ratios, solution->liquidFraction,
+                                             temperature);
+                    }
+                    using ValueType = typename FluidState::ValueType;
+                    const auto residual = twoPhase
+                        ? flashedResidual(fluidState, ValueType(temperature), hSpec, cfg,
+                                          warmStart, twoPhaseMethod, ptTolerance, eosRegionIdx,
+                                          verbosity, SplitReuse::tested)
+                        : residualAt(temperature);
+                    if (withinTolerance(residual)) {
+                        if (verbosity >= 1) {
+                            OpmLog::debug(fmt::format("PHFlash: solved from the incoming phase "
+                                                      "split at {} K",
+                                                      temperature));
+                        }
+                        return true;
+                    }
+                    if (verbosity >= 1) {
+                        OpmLog::debug(fmt::format("PHFlash: the flash at {} K does not confirm "
+                                                  "the solution from the incoming phase split",
+                                                  temperature));
+                    }
+                    if (!residual) {
+                        break;
+                    }
+                    from = temperature;
+                }
+            }
+        }
+
+        // Stage 2: Newton's method on T; its bracket, if any, seeds stage 3.
+        std::optional<Bracket> bracket;
+        if constexpr (newtonStageProvider) {
+            if (cfg.newtonStart) {
+                // The stage flashes a copy of the state whose temperature is
+                // its one AD variable: the isothermal flash then carries
+                // dL/dT, dx/dT and dy/dT, which give the slope of r without a
+                // further flash.
+                SearchState searchState;
+                searchState.setPressure(FluidSystem::oilPhaseIdx,
+                                        getValue(fluidState.pressure(FluidSystem::oilPhaseIdx)));
+                searchState.setPressure(FluidSystem::gasPhaseIdx,
+                                        getValue(fluidState.pressure(FluidSystem::gasPhaseIdx)));
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    searchState.setMoleFraction(compIdx,
+                                                getValue(fluidState.moleFraction(compIdx)));
+                }
+
+                // r and dr/dT; empty where r cannot be evaluated at T.
+                // reuseSplit passes a nearby split on with its L (see
+                // WarmStart).
+                auto evaluateWithSlope = [&](const Scalar T,
+                                             const bool reuseSplit) -> std::optional<SlopedTrial> {
+                    if (searchWithoutFlash) {
+                        return caloricTrial(T);
+                    }
+                    const auto r = flashedResidual(searchState, SearchEval::createVariable(T, 0),
+                                                   hSpec, cfg, warmStart, twoPhaseMethod,
+                                                   ptTolerance, eosRegionIdx, verbosity,
+                                                   reuseSplit ? SplitReuse::nearby
+                                                              : SplitReuse::none);
+                    if (!r) {
+                        return std::nullopt;
+                    }
+                    return SlopedTrial{Trial{T, *r},
+                                       slopeAlongFlash(searchState, tLo, tHi, cfg, eosRegionIdx),
+                                       warmStart.lastFlashTested()};
+                };
+
+                const auto outcome = newton(evaluateWithSlope, start, tLo, tHi, cfg);
+                if (outcome.temperature && acceptNewtonSolution(*outcome.temperature)) {
+                    return true;
+                }
+                bracket = outcome.bracket;
+                if (verbosity >= 1) {
+                    const auto stop = outcome.temperature
+                                          ? "is not confirmed by the flash at its solution"
+                                          : "did not converge";
+                    OpmLog::debug(fmt::format("PHFlash: the Newton stage from {} K {}; the "
+                                              "bracket search goes on {}",
+                                              start, stop,
+                                              bracket ? "from its bracket" : "over the interval"));
+                }
+            }
+        }
+
+        // Stage 3: false position on a bracket.
         if (!bracket) {
-            return false;
+            bracket = findBracket(evaluate, tLo, tHi, cfg, verbosity);
+            if (!bracket) {
+                return false;
+            }
         }
         const auto temperature = illinois(evaluate, *bracket, cfg, verbosity);
         if (!temperature) {
             return false;
         }
-
-        // Flash the state at the solution, and accept it only if the
-        // enthalpy matches there.
-        const auto residual = residualAt(*temperature);
-        return residual && std::abs(*residual) <= cfg.enthalpyTolerance;
+        return acceptAt(*temperature);
     }
 
 private:
@@ -274,6 +481,95 @@ private:
     //! Limit on the evaluations of one bracketToward() call.
     static constexpr int maxBoundarySteps = 64;
 
+    //! A trial with the slope dr/dT [J/(mol K)], where that can be evaluated.
+    struct SlopedTrial
+    {
+        Trial trial;
+        std::optional<Scalar> slope;
+        //! Whether the flash of the trial ran its stability test.
+        bool stabilityTested = true;
+    };
+
+    //! Where the Newton stage stopped: the converged temperature, if it
+    //! converged, and the bracket it found, if any.
+    struct NewtonOutcome
+    {
+        std::optional<Scalar> temperature;
+        std::optional<Bracket> bracket;
+    };
+
+    //! A converged split of the combined Newton stage: its temperature, its
+    //! liquid fraction, which lies outside (0, 1) where the mixture is a
+    //! single phase at that temperature (a negative flash), and its
+    //! equilibrium ratios y/x. A single-phase solution of stage 1 has
+    //! liquidFraction -1 and no ratios.
+    struct SplitSolution
+    {
+        Scalar temperature;
+        Scalar liquidFraction;
+        std::array<Scalar, numComponents> ratios{};
+    };
+
+    //! Limit on one Newton step [K]. A poor slope, at a kink of H(T) or far
+    //! from the root, cannot throw a trial across the interval. The Newton
+    //! stage on T doubles it after each step cut to it until the root is
+    //! bracketed.
+    static constexpr Scalar maxNewtonStep = 30.0;
+
+    //! Distance [K] within which a Newton trial takes a converged two-phase
+    //! split on with its L (see WarmStart).
+    static constexpr Scalar splitWindow = 5.0;
+
+    //! A Newton trial reached by a step [K] longer than this takes the split
+    //! on. A shorter step usually precedes convergence; that trial runs the
+    //! stability test (rule 1).
+    static constexpr Scalar splitReuseStep = 0.1;
+
+    //! Distance [K] within which the flash at the solution of the Newton
+    //! stage on T takes the split of a trial that ran its stability test.
+    static constexpr Scalar confirmedSplitWindow = 1e-3;
+
+    //! Which cached split a flash takes on with its L (see WarmStart).
+    enum class SplitReuse
+    {
+        none,   //!< K only (rule 1)
+        nearby, //!< a split within splitWindow
+        tested  //!< a split within confirmedSplitWindow whose flash ran its stability test
+    };
+
+    //! Distance [K] from T of the two states whose enthalpies give dr/dT:
+    //! small against the curvature of H(T), large against its round-off. An
+    //! error in the slope changes the Newton step, not the solution, which
+    //! the residual decides.
+    static constexpr Scalar slopeStep = 1e-3;
+
+    //! The state of the Newton stage: temperature is the one AD variable.
+    using SearchEval = DenseAd::Evaluation<Scalar, 1>;
+    using SearchState = CompositionalFluidState<SearchEval, FluidSystem>;
+
+    static constexpr bool builtInProvider =
+        std::is_same_v<EnthalpyCalc, MixtureEnthalpy<Scalar, FluidSystem>>;
+
+    //! Whether the Newton stage on T, which evaluates the provider on
+    //! SearchState, runs with this provider. A replacement opts in, since a
+    //! check of the call alone does not see into the body of a template.
+    static constexpr bool newtonStageProvider =
+        builtInProvider || requires { requires EnthalpyCalc::newtonStage; };
+
+    //! The state of the combined Newton stage, with AD variables x (slots
+    //! 0 to n-1), y (n to 2n-1), L (2n) and T (2n+1).
+    static constexpr int numSplitUnknowns = 2 * numComponents + 2;
+    using SplitEval = DenseAd::Evaluation<Scalar, numSplitUnknowns>;
+    using SplitState = CompositionalFluidState<SplitEval, FluidSystem>;
+
+    //! Limit on the iterations of the combined Newton stage. From a nearby
+    //! split it converges in a few; one that needs more hands over.
+    static constexpr int maxSplitIterations = 20;
+
+    //! Below this sum_i ln(y_i/x_i)^2 the two phases count as one, as in
+    //! PTFlash.
+    static constexpr Scalar coincidentPhases = 1e-5;
+
     /*!
      * \brief Warm start between nearby trials: the equilibrium ratios of a
      *        converged two-phase trial seed the next isothermal flash better
@@ -291,7 +587,22 @@ private:
      *   2. The seed is reused only within maxStep of the temperature that
      *      produced it. With rule 1 this is a performance choice, not a
      *      correctness guard. The two ends of the interval are evaluated back
-     *      to back and therefore always start cold.
+     *      to back, too far apart to seed each other.
+     *
+     * The Newton stage on T relaxes rule 1: a trial within splitWindow of a
+     * converged two-phase trial, reached by a step longer than
+     * splitReuseStep, takes its L too and skips the stability test. The
+     * flash goes on to the negative flash, which labels a mixture that has
+     * left the two-phase region as one phase, and PTFlash retests the
+     * stability of a split that collapses onto coincident phases. The
+     * Newton stage converges only on a trial that ran its stability test,
+     * and the flash at its solution, within confirmedSplitWindow of that
+     * trial, takes the trial's split on: the trial verified the phase state,
+     * and the negative flash labels a mixture that left the two-phase region
+     * in between. The flash that verifies a two-phase solution of the
+     * combined Newton stage takes that split on in the same way: the
+     * stage solved the flash equations there, from the split of a flashed
+     * state, so the flash checks its enthalpy, not its phase state.
      *
      * Only a two-phase split with strictly positive x and y is cached
      * (single-phase ratios carry no information, and a zero mole fraction
@@ -304,32 +615,80 @@ private:
             : maxStep(window)
         {}
 
-        //! Seed a flash at T from the cached ratios; false if they do not apply.
+        //! Seed a flash at T from the cached ratios; false if they do not
+        //! apply. A converged split that reuse admits also passes its L, so
+        //! that the flash skips its stability test.
         template <class FluidState>
-        bool seed(FluidState& fluidState, const Scalar T) const
+        bool seed(FluidState& fluidState, const Scalar T,
+                  const SplitReuse reuse = SplitReuse::none)
         {
             using ValueType = typename FluidState::ValueType;
 
+            passedSplit = false;
             if (!(valid && std::abs(T - temperature) <= maxStep)) {
                 return false;
             }
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 fluidState.setKvalue(compIdx, ValueType(K[compIdx]));
             }
-            fluidState.setLvalue(ValueType(-1.0)); // rule 1
+            const bool reuseSplit = splitReusable
+                && ((reuse == SplitReuse::nearby && std::abs(T - temperature) <= splitWindow)
+                    || (reuse == SplitReuse::tested && splitTested
+                        && std::abs(T - temperature) <= confirmedSplitWindow));
+            if (reuseSplit) {
+                OPM_FLASH_COUNT(cacheHits);
+                fluidState.setLvalue(ValueType(liquidFraction));
+                passedSplit = true;
+            }
+            else {
+                fluidState.setLvalue(ValueType(-1.0)); // rule 1
+            }
             return true;
         }
 
-        //! Cache the converged split of a state flashed at T, if it qualifies.
-        template <class FluidState>
-        void store(const FluidState& fluidState, const Scalar T)
+        //! Whether the last seed passed a split on with its L.
+        bool passedSplitOn() const
         {
+            return passedSplit;
+        }
+
+        //! Whether the last stored flash ran its stability test.
+        bool lastFlashTested() const
+        {
+            return lastTested;
+        }
+
+        //! Cache the equilibrium ratios that a two-phase incoming state
+        //! carries (L in (0, 1), every K positive and finite) for a flash at
+        //! T. As the converged ratios of a trial, they seed K only (rule 1).
+        template <class FluidState>
+        void storeIncoming(const FluidState& fluidState, const Scalar T)
+        {
+            const Scalar L = getValue(fluidState.L());
+            valid = L > 0.0 && L < 1.0;
+            for (int compIdx = 0; valid && compIdx < numComponents; ++compIdx) {
+                K[compIdx] = getValue(fluidState.K(compIdx));
+                valid = K[compIdx] > 0.0 && std::isfinite(K[compIdx]);
+            }
+            temperature = T;
+            splitReusable = false;
+        }
+
+        //! Cache the converged split of a state flashed at T, if it
+        //! qualifies; tested tells whether the flash ran its stability test.
+        template <class FluidState>
+        void store(const FluidState& fluidState, const Scalar T, const bool tested = true)
+        {
+            lastTested = tested;
             const Scalar L = getValue(fluidState.L());
             valid = L > 0.0 && L < 1.0;
             if (!valid) {
                 return;
             }
             temperature = T;
+            liquidFraction = L;
+            splitReusable = true;
+            splitTested = tested;
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 const Scalar x = getValue(
                     fluidState.moleFraction(FluidSystem::oilPhaseIdx, compIdx));
@@ -343,6 +702,22 @@ private:
             }
         }
 
+        //! Cache the split (K, L) that the combined Newton stage solved for
+        //! at T, for the flash that verifies it there; it counts as tested
+        //! (rule 1 is relaxed as for a trial that ran its stability test).
+        void storeSplit(const std::array<Scalar, numComponents>& ratios, const Scalar L,
+                        const Scalar T)
+        {
+            valid = std::ranges::all_of(ratios, [](const Scalar k) {
+                return k > 0.0 && std::isfinite(k);
+            });
+            temperature = T;
+            liquidFraction = L;
+            splitReusable = valid;
+            splitTested = valid;
+            K = ratios;
+        }
+
         void drop()
         {
             valid = false;
@@ -353,13 +728,20 @@ private:
         bool valid = false;
         std::array<Scalar, numComponents> K{};
         Scalar temperature = 0.0;
+        Scalar liquidFraction = -1.0;
+        bool splitReusable = false;
+        bool splitTested = false;
+        bool passedSplit = false;
+        bool lastTested = true;
     };
 
     /*!
      * \brief Flash the state at T and return r = H(T) - hSpec of the flashed
      *        state.
      *
-     * A warm-started flash that fails drops the seed and retries cold.
+     * A warm-started flash that fails drops the seed and retries cold. The
+     * derivatives that temperature carries are propagated by the flash.
+     * reuse selects the cached split passed on with its L (see WarmStart).
      *
      * \return r(T), or nothing where the isothermal flash or the enthalpy
      *         throws std::runtime_error or Dune::FMatrixError, or where r is
@@ -367,23 +749,27 @@ private:
      */
     template <class FluidState>
     static std::optional<Scalar> flashedResidual(FluidState& fluidState,
-                                                 const Scalar T,
+                                                 const typename FluidState::ValueType& temperature,
                                                  const Scalar hSpec,
                                                  const Config& cfg,
                                                  WarmStart& warmStart,
                                                  const PTFlashMethod twoPhaseMethod,
                                                  const Scalar ptTolerance,
                                                  const unsigned eosRegionIdx,
-                                                 const int verbosity)
+                                                 const int verbosity,
+                                                 const SplitReuse reuse = SplitReuse::none)
     {
         using Flash = PTFlash<Scalar, FluidSystem, true>;
         using ValueType = typename FluidState::ValueType;
 
         OPM_FLASH_COUNT(phEvaluations);
-        fluidState.setTemperature(ValueType(T));
+        const Scalar T = getValue(temperature);
+        fluidState.setTemperature(temperature);
 
         bool solved = false;
-        if (warmStart.seed(fluidState, T)) {
+        bool tested = true;
+        if (warmStart.seed(fluidState, T, reuse)) {
+            tested = !warmStart.passedSplitOn();
             try {
                 Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
                 solved = true;
@@ -403,8 +789,9 @@ private:
                 }
                 fluidState.setLvalue(ValueType(-1.0));
                 Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
+                tested = true;
             }
-            warmStart.store(fluidState, T);
+            warmStart.store(fluidState, T, tested);
 
             const Scalar r = getValue(EnthalpyCalc::mixtureEnthalpy(
                 fluidState, cfg.cpTable, eosRegionIdx, cfg.model)) - hSpec;
@@ -415,6 +802,516 @@ private:
         catch (const std::runtime_error&) {
         }
         catch (const Dune::FMatrixError&) {
+        }
+        return std::nullopt;
+    }
+
+    /*!
+     * \brief dr/dT of a search state flashed at T.
+     *
+     * The isothermal flash leaves dL/dT, dx/dT and dy/dT in the derivatives of
+     * the state. The enthalpy is evaluated on two copies of the state moved
+     * along that tangent to slopeStep on either side of T, within [tLo, tHi],
+     * and dr/dT is their difference quotient. This needs no further flash,
+     * and holds for single-phase states too, whose split does not move. The
+     * enthalpy provider returns values only, which rules out AD for dr/dT.
+     *
+     * \return dr/dT, or nothing where the enthalpy cannot be evaluated on a
+     *         copy or the quotient is not finite
+     */
+    static std::optional<Scalar> slopeAlongFlash(const SearchState& state,
+                                                 const Scalar tLo,
+                                                 const Scalar tHi,
+                                                 const Config& cfg,
+                                                 const unsigned eosRegionIdx)
+    {
+        const Scalar T = state.temperature(0).value();
+        const Scalar below = std::max(T - slopeStep, tLo);
+        const Scalar above = std::min(T + slopeStep, tHi);
+        if (!(above > below)) {
+            return std::nullopt;
+        }
+
+        auto enthalpyAt = [&](const Scalar t) {
+            const Scalar s = t - T;
+            SearchState moved = state;
+            moved.setTemperature(SearchEval(t));
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                for (const auto phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                    const auto& x = state.moleFraction(phaseIdx, compIdx);
+                    moved.setMoleFraction(phaseIdx, compIdx,
+                                          SearchEval(x.value() + s * x.derivative(0)));
+                }
+            }
+            moved.setLvalue(SearchEval(state.L().value() + s * state.L().derivative(0)));
+            return getValue(EnthalpyCalc::mixtureEnthalpy(moved, cfg.cpTable, eosRegionIdx, cfg.model));
+        };
+
+        try {
+            const Scalar slope = (enthalpyAt(above) - enthalpyAt(below)) / (above - below);
+            if (!std::isfinite(slope)) {
+                return std::nullopt;
+            }
+            return slope;
+        }
+        catch (const std::runtime_error&) {
+            return std::nullopt;
+        }
+        catch (const Dune::FMatrixError&) {
+            return std::nullopt;
+        }
+    }
+
+    /*!
+     * \brief Safeguarded Newton iteration on r(T) from t in [tLo, tHi].
+     *
+     * H increases with T, so a trial with r > 0 bounds the root from above
+     * and one with r < 0 from below. The Newton step is taken where the slope
+     * is positive and the step stays inside these bounds. Otherwise the
+     * iteration bisects between the bounds once both are evaluated, and before
+     * that moves toward the root by the step limit. No step is longer than
+     * the step limit, maxNewtonStep at first; until both bounds are
+     * evaluated, a step cut to the limit doubles it for the next step, so a
+     * root far from the start is reached in a few trials. The iteration has
+     * converged when the Newton step is
+     * within cfg.temperatureTolerance, and then returns the temperature after
+     * that step, or when the bounds are.
+     *
+     * It stops without a temperature where a trial cannot be evaluated, where
+     * it reaches an end of the interval without a sign change, or after
+     * cfg.maxIterations.
+     *
+     * A trial reached by a step longer than splitReuseStep may take a nearby
+     * split on and skip its stability test (see WarmStart); the iteration
+     * converges only on a trial that ran it, and evaluates the next point
+     * with the test where an untested trial would have converged.
+     *
+     * \param evaluate returns r(T) and dr/dT, or nothing where r cannot be
+     *        evaluated; its second argument allows the split to be taken on
+     * \return the converged temperature, if any, and the bracket of the
+     *         evaluated bounds, if both are
+     */
+    template <class EvaluateWithSlope>
+    static NewtonOutcome newton(const EvaluateWithSlope& evaluate,
+                                Scalar t,
+                                const Scalar tLo,
+                                const Scalar tHi,
+                                const Config& cfg)
+    {
+        std::optional<Trial> below; // evaluated, with r < 0
+        std::optional<Trial> above; // evaluated, with r > 0
+        Scalar lower = tLo;
+        Scalar upper = tHi;
+        auto bracket = [&]() -> std::optional<Bracket> {
+            if (below && above) {
+                return Bracket{*below, *above};
+            }
+            return std::nullopt;
+        };
+
+        // A trial reached by a long step takes a nearby split on (see
+        // WarmStart); the first takes one from an earlier stage, if any.
+        bool reuseSplit = true;
+        Scalar stepLimit = maxNewtonStep;
+        for (int iteration = 0; iteration < cfg.maxIterations; ++iteration) {
+            const auto sloped = evaluate(t, reuseSplit);
+            if (!sloped) {
+                return {std::nullopt, bracket()};
+            }
+            const Trial& trial = sloped->trial;
+            if (trial.residual == 0.0) {
+                return {t, bracket()};
+            }
+            if (trial.residual > 0.0) {
+                above = trial;
+                upper = t;
+            }
+            else {
+                below = trial;
+                lower = t;
+            }
+
+            const bool newtonStep = sloped->slope && *sloped->slope > 0.0;
+            const Scalar step = newtonStep ? -trial.residual / *sloped->slope : 0.0;
+            const bool stepConverged = newtonStep && std::abs(step) <= cfg.temperatureTolerance;
+            if (!sloped->stabilityTested
+                && (stepConverged
+                    || (below && above && upper - lower <= cfg.temperatureTolerance)))
+            {
+                // Converge only on a trial that ran its stability test: the
+                // residual of a split taken on differs from that of the full
+                // flash within the tolerance of the isothermal flash.
+                t = stepConverged ? std::clamp(t + step, lower, upper) : t;
+                reuseSplit = false;
+                continue;
+            }
+            // The step costs no evaluation and makes the residual at the
+            // solution quadratically small rather than of order slope * step.
+            if (stepConverged) {
+                return {std::clamp(t + step, lower, upper), bracket()};
+            }
+            if (below && above && upper - lower <= cfg.temperatureTolerance) {
+                return {t, bracket()};
+            }
+
+            Scalar next = t + step;
+            bool limited = false;
+            if (!(next > lower && next < upper)) {
+                if (below && above) {
+                    next = Scalar(0.5) * (lower + upper);
+                }
+                else {
+                    next = trial.residual > 0.0 ? t - stepLimit : t + stepLimit;
+                    limited = true;
+                }
+            }
+            limited = limited || std::abs(next - t) > stepLimit;
+            next = std::clamp(next, t - stepLimit, t + stepLimit);
+            next = std::clamp(next, lower, upper);
+            if (next == t) {
+                return {std::nullopt, bracket()};
+            }
+            if (limited && !(below && above)) {
+                stepLimit *= 2.0;
+            }
+            reuseSplit = std::abs(next - t) > splitReuseStep;
+            t = next;
+        }
+        return {std::nullopt, bracket()};
+    }
+
+    /*!
+     * \brief Solution temperature from the phase split of the incoming state,
+     *        without an isothermal flash.
+     *
+     * A two-phase split (0 < L < 1, positive x and y, distinct phases) starts
+     * splitNewton() from the temperature start. A two-phase state that
+     * carries its equilibrium ratios K and L but not its phase compositions
+     * (either phase does not sum to one) starts from x = z / (L + (1 - L) K)
+     * and y = K x, each normalised. Where splitNewton() converges to a
+     * liquid fraction outside (0, 1), singlePhaseNewton() goes on from its
+     * temperature. A single-phase state as PTFlash leaves it (L = 0 or 1,
+     * x = y summing to one) starts singlePhaseNewton().
+     *
+     * \return the temperature, with the split where it is two-phase, or
+     *         nothing for another incoming state or where the iteration does
+     *         not converge
+     */
+    template <class FluidState>
+    static std::optional<SplitSolution> fromIncomingSplit(const FluidState& fluidState,
+                                                          const Scalar start,
+                                                          const Scalar hSpec,
+                                                          const Scalar tLo,
+                                                          const Scalar tHi,
+                                                          const Config& cfg,
+                                                          const Scalar ptTolerance,
+                                                          const unsigned eosRegionIdx,
+                                                          const int verbosity)
+    {
+        const Scalar L = getValue(fluidState.L());
+        std::array<Scalar, numComponents> x{};
+        std::array<Scalar, numComponents> y{};
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            x[compIdx] = getValue(fluidState.moleFraction(FluidSystem::oilPhaseIdx, compIdx));
+            y[compIdx] = getValue(fluidState.moleFraction(FluidSystem::gasPhaseIdx, compIdx));
+        }
+
+        std::optional<Scalar> temperature;
+        std::optional<SplitSolution> twoPhase;
+        if (L == 0.0 || L == 1.0) {
+            // PTFlash leaves both phases of a single-phase state at the
+            // overall composition; a state that was not flashed is not used.
+            const Scalar sumX = std::accumulate(x.begin(), x.end(), Scalar(0.0));
+            if (x != y || !(std::abs(sumX - 1.0) <= 1e-6)) {
+                return std::nullopt;
+            }
+            temperature = singlePhaseNewton(fluidState, start, hSpec, tLo, tHi, cfg, eosRegionIdx);
+        }
+        else {
+            const auto sumsToOne = [](const std::array<Scalar, numComponents>& w) {
+                return std::abs(std::accumulate(w.begin(), w.end(), Scalar(0.0)) - 1.0) <= 1e-6;
+            };
+            if (L > 0.0 && L < 1.0 && !(sumsToOne(x) && sumsToOne(y))) {
+                splitFromRatios(fluidState, L, x, y);
+            }
+            const auto inUnitInterval = [](const Scalar w) { return w > 0.0 && w <= 1.0; };
+            if (!(L > 0.0 && L < 1.0) || !std::ranges::all_of(x, inUnitInterval)
+                || !std::ranges::all_of(y, inUnitInterval) || phasesCoincide(x, y))
+            {
+                return std::nullopt;
+            }
+            const auto split = splitNewton(fluidState, x, y, L, start, hSpec, tLo, tHi, cfg,
+                                           ptTolerance, eosRegionIdx);
+            if (split && split->liquidFraction > 0.0 && split->liquidFraction < 1.0) {
+                temperature = split->temperature;
+                twoPhase = split;
+            }
+            else if (split) {
+                temperature = singlePhaseNewton(fluidState, split->temperature, hSpec, tLo, tHi,
+                                                cfg, eosRegionIdx);
+            }
+        }
+        if (!temperature && verbosity >= 1) {
+            OpmLog::debug(fmt::format("PHFlash: the Newton stage on the incoming phase split "
+                                      "from {} K did not converge",
+                                      start));
+        }
+        if (twoPhase || !temperature) {
+            return twoPhase;
+        }
+        return SplitSolution{*temperature, -1.0};
+    }
+
+    /*!
+     * \brief Phase compositions x = z / (L + (1 - L) K) and y = K x of the
+     *        equilibrium ratios and the liquid fraction L of the state, each
+     *        normalised to sum to one. A ratio that is not positive and finite
+     *        leaves both at zero, which skips the combined stage.
+     */
+    template <class FluidState>
+    static void splitFromRatios(const FluidState& fluidState,
+                                const Scalar L,
+                                std::array<Scalar, numComponents>& x,
+                                std::array<Scalar, numComponents>& y)
+    {
+        x.fill(0.0);
+        y.fill(0.0);
+        std::array<Scalar, numComponents> xs{};
+        std::array<Scalar, numComponents> ys{};
+        Scalar sumX = 0.0;
+        Scalar sumY = 0.0;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar K = getValue(fluidState.K(compIdx));
+            if (!(K > 0.0 && std::isfinite(K))) {
+                return;
+            }
+            xs[compIdx] = getValue(fluidState.moleFraction(compIdx)) / (L + (1.0 - L) * K);
+            ys[compIdx] = K * xs[compIdx];
+            sumX += xs[compIdx];
+            sumY += ys[compIdx];
+        }
+        if (!(sumX > 0.0 && sumY > 0.0)) {
+            return;
+        }
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            x[compIdx] = xs[compIdx] / sumX;
+            y[compIdx] = ys[compIdx] / sumY;
+        }
+    }
+
+    /*!
+     * \brief newton() on the enthalpy of the overall composition z as one
+     *        phase; its slope is dH/dT at fixed composition.
+     */
+    template <class FluidState>
+    static std::optional<Scalar> singlePhaseNewton(const FluidState& fluidState,
+                                                   const Scalar start,
+                                                   const Scalar hSpec,
+                                                   const Scalar tLo,
+                                                   const Scalar tHi,
+                                                   const Config& cfg,
+                                                   const unsigned eosRegionIdx)
+    {
+        SearchState state;
+        state.setPressure(FluidSystem::oilPhaseIdx,
+                          getValue(fluidState.pressure(FluidSystem::oilPhaseIdx)));
+        state.setPressure(FluidSystem::gasPhaseIdx,
+                          getValue(fluidState.pressure(FluidSystem::gasPhaseIdx)));
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar z = getValue(fluidState.moleFraction(compIdx));
+            state.setMoleFraction(compIdx, z);
+            state.setMoleFraction(FluidSystem::oilPhaseIdx, compIdx, z);
+            state.setMoleFraction(FluidSystem::gasPhaseIdx, compIdx, z);
+        }
+        // Either label: MixtureEnthalpy takes one phase of z on its stable root.
+        state.setLvalue(1.0);
+
+        // The composition carries no derivatives, so the slope along the
+        // (empty) flash tangent is dH/dT at fixed composition.
+        auto evaluate = [&](const Scalar T, bool /*reuseSplit*/) -> std::optional<SlopedTrial> {
+            state.setTemperature(SearchEval(T));
+            try {
+                const Scalar r = getValue(EnthalpyCalc::mixtureEnthalpy(
+                    state, cfg.cpTable, eosRegionIdx, cfg.model)) - hSpec;
+                if (!std::isfinite(r)) {
+                    return std::nullopt;
+                }
+                return SlopedTrial{Trial{T, r}, slopeAlongFlash(state, tLo, tHi, cfg, eosRegionIdx)};
+            }
+            catch (const std::runtime_error&) {
+                return std::nullopt;
+            }
+            catch (const Dune::FMatrixError&) {
+                return std::nullopt;
+            }
+        };
+        return newton(evaluate, start, tLo, tHi, cfg).temperature;
+    }
+
+    //! Whether the compositions x and y are one phase (see coincidentPhases).
+    static bool phasesCoincide(const std::array<Scalar, numComponents>& x,
+                               const std::array<Scalar, numComponents>& y)
+    {
+        Scalar measure = 0.0;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar logRatio = std::log(y[compIdx] / x[compIdx]);
+            measure += logRatio * logRatio;
+        }
+        return measure < coincidentPhases;
+    }
+
+    /*!
+     * \brief Combined Newton iteration on the phase split and the
+     *        temperature, from the two-phase split (x, y, L) at T.
+     *
+     * The equations are those of the Newton iteration of PTFlash (component
+     * balances, equal fugacities scaled by the pressure, closure) and
+     * H(x, y, L, T) = hSpec under the eos_departure model, with the phase
+     * enthalpies of MixtureEnthalpy::departurePhaseEnthalpy. The step is
+     * damped to keep the mole fractions positive and to move T by at most
+     * maxNewtonStep; L is not bounded. The split is neither checked for
+     * stability nor labelled: near a critical point the iteration can end
+     * with the two phases exchanged. The caller verifies the solution with a
+     * flash that starts from its own initial K, not from this split.
+     *
+     * \return T after the last step, and L, where the flash equations hold to
+     *         ptTolerance and that step is within cfg.temperatureTolerance;
+     *         nothing where T leaves [tLo, tHi], the Jacobian is singular, a
+     *         value is not finite, the phases coincide, or maxSplitIterations
+     *         is reached
+     */
+    template <class FluidState>
+    static std::optional<SplitSolution> splitNewton(const FluidState& fluidState,
+                                                    std::array<Scalar, numComponents> x,
+                                                    std::array<Scalar, numComponents> y,
+                                                    Scalar L,
+                                                    Scalar T,
+                                                    const Scalar hSpec,
+                                                    const Scalar tLo,
+                                                    const Scalar tHi,
+                                                    const Config& cfg,
+                                                    const Scalar ptTolerance,
+                                                    const unsigned eosRegionIdx)
+    {
+        constexpr int liquidFractionIdx = 2 * numComponents;
+        constexpr int temperatureIdx = 2 * numComponents + 1;
+        constexpr auto oilPhaseIdx = FluidSystem::oilPhaseIdx;
+        constexpr auto gasPhaseIdx = FluidSystem::gasPhaseIdx;
+        using BuiltIn = MixtureEnthalpy<Scalar, FluidSystem>;
+
+        const Scalar pressure = getValue(fluidState.pressure(oilPhaseIdx));
+        std::array<Scalar, numComponents> z{};
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            z[compIdx] = getValue(fluidState.moleFraction(compIdx));
+        }
+
+        SplitState state;
+        state.setPressure(oilPhaseIdx, pressure);
+        state.setPressure(gasPhaseIdx, getValue(fluidState.pressure(gasPhaseIdx)));
+
+        Dune::FieldMatrix<Scalar, numSplitUnknowns, numSplitUnknowns> jacobian;
+        Dune::FieldVector<Scalar, numSplitUnknowns> residual;
+        Dune::FieldVector<Scalar, numSplitUnknowns> step;
+        auto setRow = [&](const int row, const SplitEval& equation) {
+            residual[row] = equation.value();
+            for (int col = 0; col < numSplitUnknowns; ++col) {
+                jacobian[row][col] = equation.derivative(col);
+            }
+        };
+
+        for (int iteration = 0; iteration < maxSplitIterations; ++iteration) {
+            if (!(T >= tLo && T <= tHi)) {
+                return std::nullopt;
+            }
+            state.setTemperature(SplitEval::createVariable(T, temperatureIdx));
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                state.setMoleFraction(oilPhaseIdx, compIdx,
+                                      SplitEval::createVariable(x[compIdx], compIdx));
+                state.setMoleFraction(gasPhaseIdx, compIdx,
+                                      SplitEval::createVariable(y[compIdx],
+                                                                numComponents + compIdx));
+            }
+            const SplitEval liquidFraction = SplitEval::createVariable(L, liquidFractionIdx);
+            state.setLvalue(liquidFraction);
+
+            try {
+                typename FluidSystem::template ParameterCache<SplitEval> paramCache(eosRegionIdx);
+                for (const auto phaseIdx : {oilPhaseIdx, gasPhaseIdx}) {
+                    paramCache.updatePhase(state, phaseIdx);
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        state.setFugacityCoefficient(phaseIdx, compIdx,
+                            FluidSystem::fugacityCoefficient(state, paramCache, phaseIdx, compIdx));
+                    }
+                }
+
+                SplitEval sumX = 0.0;
+                SplitEval sumY = 0.0;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    const SplitEval& xi = state.moleFraction(oilPhaseIdx, compIdx);
+                    const SplitEval& yi = state.moleFraction(gasPhaseIdx, compIdx);
+                    setRow(compIdx, liquidFraction * xi + (1.0 - liquidFraction) * yi - z[compIdx]);
+                    setRow(numComponents + compIdx,
+                           (state.fugacity(oilPhaseIdx, compIdx)
+                            - state.fugacity(gasPhaseIdx, compIdx)) / pressure);
+                    sumX += xi;
+                    sumY += yi;
+                }
+                setRow(liquidFractionIdx, sumX - sumY);
+                const SplitEval hOil = BuiltIn::departurePhaseEnthalpy(state, oilPhaseIdx,
+                                                                       cfg.cpTable, eosRegionIdx);
+                const SplitEval hGas = BuiltIn::departurePhaseEnthalpy(state, gasPhaseIdx,
+                                                                       cfg.cpTable, eosRegionIdx);
+                setRow(temperatureIdx,
+                       liquidFraction * hOil + (1.0 - liquidFraction) * hGas - hSpec);
+                jacobian.solve(step, residual);
+            }
+            catch (const std::runtime_error&) {
+                return std::nullopt;
+            }
+            catch (const Dune::FMatrixError&) {
+                return std::nullopt;
+            }
+            const auto isFinite = [](const Scalar v) { return std::isfinite(v); };
+            if (!std::ranges::all_of(step, isFinite)) {
+                return std::nullopt;
+            }
+
+            Scalar flashNorm = 0.0;
+            for (int row = 0; row < temperatureIdx; ++row) {
+                flashNorm += residual[row] * residual[row];
+            }
+            if (std::sqrt(flashNorm) < ptTolerance
+                && std::abs(step[temperatureIdx]) <= cfg.temperatureTolerance)
+            {
+                if (phasesCoincide(x, y)) {
+                    return std::nullopt;
+                }
+                // As in newton(), the last step costs no evaluation and makes
+                // the residual at the solution quadratically small.
+                SplitSolution solution{std::clamp(T - step[temperatureIdx], tLo, tHi), L};
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    solution.ratios[compIdx] = y[compIdx] / x[compIdx];
+                }
+                return solution;
+            }
+
+            Scalar alpha = 1.0;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (x[compIdx] - step[compIdx] <= 0.0) {
+                    alpha = std::min(alpha, Scalar(0.9) * x[compIdx] / step[compIdx]);
+                }
+                const Scalar dy = step[numComponents + compIdx];
+                if (y[compIdx] - dy <= 0.0) {
+                    alpha = std::min(alpha, Scalar(0.9) * y[compIdx] / dy);
+                }
+            }
+            alpha = std::min(alpha, maxNewtonStep / std::abs(step[temperatureIdx]));
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                x[compIdx] -= alpha * step[compIdx];
+                y[compIdx] -= alpha * step[numComponents + compIdx];
+            }
+            L -= alpha * step[liquidFractionIdx];
+            T -= alpha * step[temperatureIdx];
         }
         return std::nullopt;
     }
