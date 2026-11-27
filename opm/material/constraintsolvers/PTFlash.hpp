@@ -711,6 +711,10 @@ protected:
             OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}", "Iteration", "K-Norm", "R-Norm"));
         }
 
+        // The trial's parameter cache lives across the iterations: temperature
+        // and pressure are fixed, so it computes the pure-component parameters once.
+        ParamCache trial_param_cache(eosRegionIdx);
+
         // Grow the trial phase out of the mixture and find a stationary point
         // of the tangent-plane-distance function.
         constexpr int max_iterations = 20000;
@@ -728,7 +732,6 @@ protected:
                 trial_state.setMoleFraction(trial_phase_idx, compIdx, trial_composition[compIdx]);
             }
 
-            ParamCache trial_param_cache(eosRegionIdx);
             trial_param_cache.updatePhase(trial_state, trial_phase_idx);
 
             // Fugacity coefficients of the trial phase.
@@ -1611,14 +1614,16 @@ protected:
             }
         }
         std::string rejection;
+        // One parameter cache for all steps: temperature and pressure are
+        // fixed, so it computes the pure-component parameters once.
+        using ParamCache = typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
+        ParamCache paramCache(eosRegionIdx);
         for (int iteration = 0; iteration < max_iterations; ++iteration) {
             OPM_FLASH_COUNT(ssiIterations);
             // Compute (normalized) liquid and vapor mole fractions
             computeLiquidVapor_(fluid_state, L, K, z);
 
             // Calculate fugacity coefficient
-            using ParamCache = typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
-            ParamCache paramCache(eosRegionIdx);
             for (int phaseIdx=0; phaseIdx<numMisciblePhases; ++phaseIdx){
                 paramCache.updatePhase(fluid_state, phaseIdx);
                 for (int compIdx=0; compIdx<numComponents; ++compIdx){
