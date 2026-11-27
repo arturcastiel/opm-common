@@ -472,16 +472,6 @@ protected:
                 try {
                     OPM_FLASH_COUNT(rachfordRiceSolves);
                     L_scalar = RachfordRice::solve(K_scalar, z_scalar, verbosity);
-                    // Stored ratios with no interior split predict a single
-                    // phase from an earlier state. Substitution from an end
-                    // of [0, 1] tests only one trial phase, so the stability
-                    // test decides.
-                    if (is_warm_split && (L_scalar == 0 || L_scalar == 1)) {
-                        OPM_THROW_NOLOG(NumericalProblem,
-                                        fmt::format("The stored equilibrium ratios imply no "
-                                                    "split (L = {})",
-                                                    L_scalar));
-                    }
                     newton_jacobian = flash_2ph(z_scalar, twoPhaseMethod, K_scalar, L_scalar,
                                                 fluid_state, flash_tolerance, eosRegionIdx,
                                                 verbosity, predicted_start && is_warm_split);
