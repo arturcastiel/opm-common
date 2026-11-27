@@ -1033,8 +1033,10 @@ protected:
      *
      * The split's fugacity coefficients are those the fluid state holds for
      * its phase compositions. A root other than the stable one only raises
-     * \f$\mathrm{tpd}\f$, so the test stays a proof. Coefficients near the
-     * clamp of the equation of state prove nothing, and give false.
+     * \f$\mathrm{tpd}\f$, so the test stays a proof. Where a coefficient sits
+     * at the clamp of the equation of state, the energies are evaluated again
+     * from the unclamped logarithms: the clamp hides how far a heavy component
+     * lies below the plane.
      */
     template <class FlashFluidState, class ComponentVector>
     static bool splitIsBelowFeed_(const FlashFluidState& fluid_state,
@@ -1042,77 +1044,128 @@ protected:
                                   const Scalar L,
                                   const unsigned eosRegionIdx)
     {
-        // Within a factor of two of the clamp of CubicEOS, also with a volume shift.
-        const auto is_unclamped
-            = [](const Scalar fugacity_coefficient) {
-                  return fugacity_coefficient > 2e-10 && fugacity_coefficient < 5e9;
-              };
+        try {
+            auto change = splitGibbsEnergyChange_(fluid_state, z, L, eosRegionIdx,
+                                                  /*unclamped=*/false);
+            if (!change) {
+                change = splitGibbsEnergyChange_(fluid_state, z, L, eosRegionIdx,
+                                                 /*unclamped=*/true);
+            }
+            return change && *change < -stabilityTolerance;
+        }
+        catch (const NumericalProblem&) {
+            return false;
+        }
+    }
+
+    /*!
+     * \brief \f$L\,\mathrm{tpd}(\mathbf x) + (1 - L)\,\mathrm{tpd}(\mathbf y)\f$
+     *        of splitIsBelowFeed_().
+     *
+     * Without \p unclamped, from the coefficients the split holds and those of
+     * the fluid system for the feed; nothing when one of them sits at the
+     * clamp of the equation of state, except for a trace below 1e-10, whose
+     * term stays far below the tolerance. With \p unclamped, from the
+     * logarithms of the equation of state for the feed and both phases. The
+     * fluid system's volume shift multiplies a component's coefficient by the
+     * same factor in every composition, so it cancels in either form.
+     *
+     * \throws NumericalProblem when the equation of state has no finite
+     *         coefficient.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static std::optional<Scalar> splitGibbsEnergyChange_(const FlashFluidState& fluid_state,
+                                                         const ComponentVector& z,
+                                                         const Scalar L,
+                                                         const unsigned eosRegionIdx,
+                                                         const bool unclamped)
+    {
+        using CubicEOS = Opm::CubicEOS<Scalar, FluidSystem>;
         using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
+        constexpr Scalar traceMoleFraction = 1e-10;
+        // Within a factor of two of the clamp of CubicEOS, also with a volume shift.
+        const auto is_clamped = [](const Scalar fugacity_coefficient) {
+            return !(fugacity_coefficient > 2e-10 && fugacity_coefficient < 5e9);
+        };
+
+        // The feed's tangent plane on its stable root: the one with the lower
+        // Gibbs energy. With one real root both phase labels share it.
         FlashFluidState feed_state = fluid_state;
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             feed_state.setMoleFraction(oilPhaseIdx, compIdx, z[compIdx]);
             feed_state.setMoleFraction(gasPhaseIdx, compIdx, z[compIdx]);
         }
-        // The feed's tangent plane on its stable root: the one with the lower
-        // Gibbs energy. With one real root both phase labels share it.
         ComponentVector tangent_plane(0.);
         Scalar feed_gibbs_energy = std::numeric_limits<Scalar>::max();
-        try {
-            ParamCache param_cache(eosRegionIdx);
-            for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
-                param_cache.updatePhase(feed_state, phaseIdx);
-                ComponentVector plane(0.);
-                Scalar gibbs_energy = 0;
-                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    if (!(z[compIdx] > 0)) {
-                        continue;
-                    }
+        ParamCache param_cache(eosRegionIdx);
+        for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
+            param_cache.updatePhase(feed_state, phaseIdx);
+            ComponentVector plane(0.);
+            Scalar gibbs_energy = 0;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (!(z[compIdx] > 0)) {
+                    continue;
+                }
+                Scalar log_coefficient = 0;
+                if (unclamped) {
+                    log_coefficient = CubicEOS::computeLogFugacityCoefficient(
+                        feed_state, param_cache, phaseIdx, compIdx);
+                }
+                else {
                     const Scalar fugacity_coefficient = FluidSystem::fugacityCoefficient(
                         feed_state, param_cache, phaseIdx, compIdx);
-                    if (!is_unclamped(fugacity_coefficient)) {
-                        return false;
+                    if (is_clamped(fugacity_coefficient)) {
+                        return std::nullopt;
                     }
-                    plane[compIdx] = std::log(z[compIdx] * fugacity_coefficient);
-                    gibbs_energy += z[compIdx] * plane[compIdx];
+                    log_coefficient = std::log(fugacity_coefficient);
                 }
-                if (gibbs_energy < feed_gibbs_energy) {
-                    feed_gibbs_energy = gibbs_energy;
-                    tangent_plane = plane;
-                }
+                plane[compIdx] = std::log(z[compIdx]) + log_coefficient;
+                gibbs_energy += z[compIdx] * plane[compIdx];
+            }
+            if (gibbs_energy < feed_gibbs_energy) {
+                feed_gibbs_energy = gibbs_energy;
+                tangent_plane = plane;
             }
         }
-        catch (const NumericalProblem&) {
-            return false;
-        }
 
-        const auto tangent_plane_distance = [&](const int phaseIdx, Scalar& distance) {
+        FlashFluidState split_state = fluid_state;
+        Scalar change = 0;
+        for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
+            if (unclamped) {
+                param_cache.updatePhase(split_state, phaseIdx);
+            }
             Scalar total = 0;
             for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                 total += fluid_state.moleFraction(phaseIdx, compIdx);
             }
-            distance = 0;
+            Scalar distance = 0;
             for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                 const Scalar mole_fraction = fluid_state.moleFraction(phaseIdx, compIdx) / total;
                 if (!(z[compIdx] > 0) || !(mole_fraction > 0)) {
                     continue;
                 }
-                const Scalar fugacity_coefficient
-                    = fluid_state.fugacityCoefficient(phaseIdx, compIdx);
-                if (!is_unclamped(fugacity_coefficient)) {
-                    return false;
+                Scalar log_coefficient = 0;
+                if (unclamped) {
+                    log_coefficient = CubicEOS::computeLogFugacityCoefficient(
+                        split_state, param_cache, phaseIdx, compIdx);
+                }
+                else {
+                    const Scalar fugacity_coefficient
+                        = fluid_state.fugacityCoefficient(phaseIdx, compIdx);
+                    if (is_clamped(fugacity_coefficient) && !(mole_fraction < traceMoleFraction)) {
+                        return std::nullopt;
+                    }
+                    log_coefficient = std::log(fugacity_coefficient);
                 }
                 distance += mole_fraction
-                    * (std::log(mole_fraction * fugacity_coefficient) - tangent_plane[compIdx]);
+                    * (std::log(mole_fraction) + log_coefficient - tangent_plane[compIdx]);
             }
-            return std::isfinite(distance);
-        };
-        Scalar liquid_distance = 0;
-        Scalar vapour_distance = 0;
-        if (!tangent_plane_distance(oilPhaseIdx, liquid_distance)
-            || !tangent_plane_distance(gasPhaseIdx, vapour_distance)) {
-            return false;
+            change += (phaseIdx == oilPhaseIdx ? L : 1 - L) * distance;
         }
-        return L * liquid_distance + (1 - L) * vapour_distance < -stabilityTolerance;
+        if (!std::isfinite(change)) {
+            return std::nullopt;
+        }
+        return change;
     }
 
     /*!
