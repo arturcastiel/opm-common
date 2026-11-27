@@ -276,7 +276,7 @@ public:
             case EOSType::SRK:
                 return SRK::calcm1();
             default:
-                throw std::runtime_error("EOS type not implemented!");
+                throwEosTypeNotImplemented_();
         }
     }
 
@@ -291,7 +291,7 @@ public:
             case EOSType::SRK:
                 return SRK::calcm2();
             default:
-                throw std::runtime_error("EOS type not implemented!");
+                throwEosTypeNotImplemented_();
         }
     }
 
@@ -479,7 +479,7 @@ private:
             case EOSType::SRK:
                 return SRKE::calcOmegaA(temperature, compIdx, eosRegionIdx);
             default:
-                throw std::runtime_error("EOS type not implemented!");
+                throwEosTypeNotImplemented_();
         }
     }
 
@@ -498,7 +498,7 @@ private:
             case EOSType::SRK:
                 return SRKE::calcOmegaB();
             default:
-                throw std::runtime_error("EOS type not implemented!");
+                throwEosTypeNotImplemented_();
         }
     }
 
@@ -514,8 +514,16 @@ private:
         case EOSType::SRK:
             return SRK::omegaA();
         default:
-            throw std::runtime_error("EOS type not implemented!");
+            throwEosTypeNotImplemented_();
         }
+    }
+
+    // The switches over the equation of state are evaluated for every phase
+    // update; their throw is kept out of line so that they inline.
+    [[noreturn, gnu::noinline, gnu::cold]]
+    static void throwEosTypeNotImplemented_()
+    {
+        throw std::runtime_error("EOS type not implemented!");
     }
 
     template <class, class, unsigned>

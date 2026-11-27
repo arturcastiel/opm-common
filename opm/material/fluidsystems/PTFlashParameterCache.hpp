@@ -172,7 +172,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.A();
         case gasPhaseIdx: return gasPhaseParams_.A();
         default:
-            throw std::logic_error("The A parameter is only defined for "
+            throwNotOilOrGas_("The A parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -184,7 +184,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.B();
         case gasPhaseIdx: return gasPhaseParams_.B();
         default:
-            throw std::logic_error("The B parameter is only defined for "
+            throwNotOilOrGas_("The B parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -196,7 +196,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.Bi(compIdx);
         case gasPhaseIdx: return gasPhaseParams_.Bi(compIdx);
         default:
-            throw std::logic_error("The Bi parameter is only defined for "
+            throwNotOilOrGas_("The Bi parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -212,7 +212,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.volumeTranslationFactor(compIdx);
         case gasPhaseIdx: return gasPhaseParams_.volumeTranslationFactor(compIdx);
         default:
-            throw std::logic_error("The volume translation factor is only defined for "
+            throwNotOilOrGas_("The volume translation factor is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -224,7 +224,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.m1();
         case gasPhaseIdx: return gasPhaseParams_.m1();
         default:
-            throw std::logic_error("The m1 parameter is only defined for "
+            throwNotOilOrGas_("The m1 parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -236,7 +236,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.m2();
         case gasPhaseIdx: return gasPhaseParams_.m2();
         default:
-            throw std::logic_error("The m2 parameter is only defined for "
+            throwNotOilOrGas_("The m2 parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -255,7 +255,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.aCache(compIdx, compJIdx);
         case gasPhaseIdx: return gasPhaseParams_.aCache(compIdx, compJIdx);
         default:
-            throw std::logic_error("The aCache parameter is only defined for "
+            throwNotOilOrGas_("The aCache parameter is only defined for "
                                    "oil and gas phase");
         };
     }
@@ -358,6 +358,14 @@ public:
     }
 
 protected:
+    // The accessors above are called for every component and phase update;
+    // their throw is kept out of line so that they inline into the caller.
+    [[noreturn, gnu::noinline, gnu::cold]]
+    static void throwNotOilOrGas_(const char* message)
+    {
+        throw std::logic_error(message);
+    }
+
     /*!
      * \brief Update all parameters of a phase which only depend on
      *        temperature and/or pressure.
