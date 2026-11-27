@@ -1231,7 +1231,6 @@ protected:
         using ParamCache = typename FluidSystem::template ParameterCache<FlashEval>;
 
         FlashFluidState trial_state = fluid_state;
-        FlashFluidState reference_state = fluid_state;
         const int trial_phase_idx
             = is_vapour_trial ? static_cast<int>(gasPhaseIdx) : static_cast<int>(oilPhaseIdx);
         // Stability is a property of the mixture at its own pressure. A trial
@@ -1258,21 +1257,24 @@ protected:
         }
         ParamCache& trial_param_cache = stage_cache ? *stage_cache : *own_param_cache;
 
-        // The reference state is the feed: its fugacities do not change while
-        // the trial phase grows, so they are evaluated once. The other trial's
-        // feed has the same coefficients where it is at the same pressure on
-        // the same root: the cubic of the feed has one real root.
-        setPhaseMoleFractions_(reference_state, reference_phase_idx, z);
-        trial_param_cache.updatePhase(reference_state, reference_phase_idx);
+        // The reference state is the feed: its fugacities p phi_i z_i do not
+        // change while the trial phase grows, so they are evaluated once, in
+        // the reference phase of the trial state before the trial takes over.
+        // The other trial's feed has the same coefficients where it is at the
+        // same pressure on the same root: the cubic of the feed has one real
+        // root.
+        setPhaseMoleFractions_(trial_state, reference_phase_idx, z);
+        trial_param_cache.updatePhase(trial_state, reference_phase_idx);
+        ComponentVector reference_fugacities;
         {
-            const FlashEval& reference_pressure = reference_state.pressure(reference_phase_idx);
+            const FlashEval& reference_pressure = trial_state.pressure(reference_phase_idx);
             const FlashEval& reference_volume = trial_param_cache.molarVolume(reference_phase_idx);
             std::array<FlashEval, numComponents> reference_fugacity_coefficients;
             if (feed != nullptr && feed->valid && feed->pressure == reference_pressure
                 && feed->molar_volume == reference_volume) {
                 reference_fugacity_coefficients = feed->coefficients;
             } else {
-                CubicEOS::computeFugacityCoefficients(reference_state,
+                CubicEOS::computeFugacityCoefficients(trial_state,
                                                       trial_param_cache,
                                                       reference_phase_idx,
                                                       reference_fugacity_coefficients);
@@ -1282,8 +1284,9 @@ protected:
                 }
             }
             for (int compIdx=0; compIdx<numComponents; ++compIdx){
-                reference_state.setFugacityCoefficient(
+                trial_state.setFugacityCoefficient(
                     reference_phase_idx, compIdx, reference_fugacity_coefficients[compIdx]);
+                reference_fugacities[compIdx] = trial_state.fugacity(reference_phase_idx, compIdx);
             }
         }
 
@@ -1349,8 +1352,7 @@ protected:
                     continue;
                 }
                 const auto trial_fugacity = trial_state.fugacity(trial_phase_idx, compIdx);
-                const auto reference_fugacity
-                    = reference_state.fugacity(reference_phase_idx, compIdx);
+                const auto& reference_fugacity = reference_fugacities[compIdx];
                 substitution_factor[compIdx] = is_vapour_trial
                     ? reference_fugacity / trial_fugacity / trial_sum
                     : trial_fugacity / reference_fugacity * trial_sum;
