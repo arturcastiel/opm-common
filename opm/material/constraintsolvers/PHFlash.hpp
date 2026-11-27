@@ -511,7 +511,9 @@ private:
     };
 
     //! Limit on one Newton step [K]. A poor slope, at a kink of H(T) or far
-    //! from the root, cannot throw a trial across the interval.
+    //! from the root, cannot throw a trial across the interval. The Newton
+    //! stage on T doubles it after each step cut to it until the root is
+    //! bracketed.
     static constexpr Scalar maxNewtonStep = 30.0;
 
     //! Distance [K] within which a Newton trial takes a converged two-phase
@@ -867,8 +869,11 @@ private:
      * and one with r < 0 from below. The Newton step is taken where the slope
      * is positive and the step stays inside these bounds. Otherwise the
      * iteration bisects between the bounds once both are evaluated, and before
-     * that moves toward the root by maxNewtonStep. No step is longer than
-     * maxNewtonStep. The iteration has converged when the Newton step is
+     * that moves toward the root by the step limit. No step is longer than
+     * the step limit, maxNewtonStep at first; until both bounds are
+     * evaluated, a step cut to the limit doubles it for the next step, so a
+     * root far from the start is reached in a few trials. The iteration has
+     * converged when the Newton step is
      * within cfg.temperatureTolerance, and then returns the temperature after
      * that step, or when the bounds are.
      *
@@ -907,6 +912,7 @@ private:
         // A trial reached by a long step takes a nearby split on (see
         // WarmStart); the first takes one from an earlier stage, if any.
         bool reuseSplit = true;
+        Scalar stepLimit = maxNewtonStep;
         for (int iteration = 0; iteration < cfg.maxIterations; ++iteration) {
             const auto sloped = evaluate(t, reuseSplit);
             if (!sloped) {
@@ -949,18 +955,24 @@ private:
             }
 
             Scalar next = t + step;
+            bool limited = false;
             if (!(next > lower && next < upper)) {
                 if (below && above) {
                     next = Scalar(0.5) * (lower + upper);
                 }
                 else {
-                    next = trial.residual > 0.0 ? t - maxNewtonStep : t + maxNewtonStep;
+                    next = trial.residual > 0.0 ? t - stepLimit : t + stepLimit;
+                    limited = true;
                 }
             }
-            next = std::clamp(next, t - maxNewtonStep, t + maxNewtonStep);
+            limited = limited || std::abs(next - t) > stepLimit;
+            next = std::clamp(next, t - stepLimit, t + stepLimit);
             next = std::clamp(next, lower, upper);
             if (next == t) {
                 return {std::nullopt, bracket()};
+            }
+            if (limited && !(below && above)) {
+                stepLimit *= 2.0;
             }
             reuseSplit = std::abs(next - t) > splitReuseStep;
             t = next;
