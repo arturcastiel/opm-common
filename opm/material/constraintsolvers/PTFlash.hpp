@@ -1875,6 +1875,9 @@ protected:
                         /*is_vapour_trial=*/false, stable_phase_idx, eosRegionIdx, verbosity,
                         has_coefficients ? &liquid_coefficients[stable_phase_idx] : nullptr);
         return is_trivial || trial_sum < 1.0 + stabilityTolerance;
+    }
+
+    /*!
      * \brief Michelsen's critical-point distance of a reference feed,
      *
      * \f[ b = \lambda_{\min}(\mathbf B), \qquad
