@@ -670,6 +670,30 @@ protected:
     }
 
     /*!
+     * \brief Whether trivialSolutionMeasure_() is below
+     *        trivialSolutionTolerance.
+     *
+     * A single ratio outside [0.99, 1.01] puts the measure above
+     * \f$\ln^2 1.01 > 9.9 \cdot 10^{-5}\f$, and so above the tolerance: a sum
+     * of non-negative terms is rounded no lower than any of them. The
+     * logarithms are taken only where all ratios are inside. The answer is
+     * that of the measure.
+     */
+    template <class ComponentVector>
+    static bool isTrivialSolution_(const ComponentVector& equilibrium_ratios)
+    {
+        static_assert(trivialSolutionTolerance < 9.9e-5,
+                      "the band [0.99, 1.01] must lie inside the trivial-solution tolerance");
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar equilibrium_ratio = Opm::getValue(equilibrium_ratios[compIdx]);
+            if (!(equilibrium_ratio >= 0.99 && equilibrium_ratio <= 1.01)) {
+                return false;
+            }
+        }
+        return trivialSolutionMeasure_(equilibrium_ratios) < trivialSolutionTolerance;
+    }
+
+    /*!
      * \brief Updates a phase in the parameter cache and stores the fugacity
      *        coefficients of all its components in the fluid state.
      *
@@ -873,16 +897,14 @@ protected:
                 const auto substitution_error = Opm::getValue(substitution_factor[compIdx]) - 1.0;
                 substitution_residual += substitution_error * substitution_error;
             }
-            const Scalar trivial_residual = trivialSolutionMeasure_(K);
-
             // Print iteration info
             if (verbosity >= 3) {
-                OpmLog::debug(fmt::format(
-                    "{:>10}{:>16}{:>16}", iteration, trivial_residual, substitution_residual));
+                OpmLog::debug(fmt::format("{:>10}{:>16}{:>16}", iteration,
+                                          trivialSolutionMeasure_(K), substitution_residual));
             }
 
             // Check convergence
-            isTrivial = (trivial_residual < trivialSolutionTolerance);
+            isTrivial = isTrivialSolution_(K);
             if (isTrivial || substitution_residual < substitutionTolerance) {
                 return;
             }
@@ -1102,8 +1124,7 @@ protected:
             ++active_components;
             equilibrium_ratios[compIdx] = vapour_mole_fraction / liquid_mole_fraction;
         }
-        return active_components >= 2
-            && trivialSolutionMeasure_(equilibrium_ratios) < trivialSolutionTolerance;
+        return active_components >= 2 && isTrivialSolution_(equilibrium_ratios);
     }
 
     /*!
