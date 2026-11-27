@@ -883,7 +883,10 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug("Calculate composition using Successive Substitution.");
             }
-            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
+            // Extrapolated: within its 100 steps plain substitution does not
+            // converge next to a critical point.
+            converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity,
+                                                           /*extrapolate=*/true);
             break;
 
         case PTFlashMethod::SsiNewton:
