@@ -158,6 +158,10 @@ Answer<FluidSystem> checkState(double p, double T,
         }
         if (kernel_ok && reference.ok) {
             BOOST_CHECK_EQUAL(kernel.singlePhase, reference.single);
+            if (kernel.singlePhase && reference.single) {
+                // the single-phase label
+                BOOST_CHECK_EQUAL(kernel.L, reference.L);
+            }
             if (!kernel.singlePhase && !reference.single) {
                 BOOST_CHECK_SMALL(kernel.L - reference.L, tolerance);
                 for (int c = 0; c < N; ++c) {
@@ -504,7 +508,7 @@ BOOST_AUTO_TEST_CASE(StagesGiveTheFlash)
                 }
                 D::stabilityVerdict(trivial[1], sum[1], composition[1], trivial[0], sum[0], composition[0],
                                     a.singlePhase, a.K, s, z);
-                a.status = D::flashScalarAfterStability(ctx, z, a.K, a.L, s, a.singlePhase, true, false);
+                a.status = D::flashScalarAfterStability(ctx, z, a.K, a.L, s, a.singlePhase, true, false, &root);
             }
             BOOST_TEST_CONTEXT("p = " << p << " Pa, T = " << T << " K")
             {

@@ -2046,6 +2046,7 @@ OPM_PTFK Scalar liLabel(const Parameters<Scalar, N>& params, Scalar T, const V<S
  * \param is_single_phase in: the verdict of the cold start's stability
  *        test (false for a warm start or a split from flash first); out:
  *        the phase state.
+ * \param cold_feed_root the feed's stable root from that test, if it ran.
  */
 template <class Scalar, int N>
 OPM_PTFK Status flashScalarAfterStability(Context<Scalar, N>& ctx,
@@ -2055,9 +2056,14 @@ OPM_PTFK Status flashScalarAfterStability(Context<Scalar, N>& ctx,
                                           Phases<Scalar, N>& s,
                                           bool& is_single_phase,
                                           const bool is_cold_start,
-                                          const bool split_from_flash_first)
+                                          const bool split_from_flash_first,
+                                          const FeedRoot<Scalar>* cold_feed_root = nullptr)
 {
     FeedRoot<Scalar> stable_feed_root{liquid, false, Scalar(0)};
+    bool has_feed_root = cold_feed_root != nullptr;
+    if (has_feed_root) {
+        stable_feed_root = *cold_feed_root;
+    }
     bool is_negative_flash = false;
     if (!is_single_phase && !split_from_flash_first) {
         bool is_warm_split = !is_cold_start;
@@ -2100,6 +2106,7 @@ OPM_PTFK Status flashScalarAfterStability(Context<Scalar, N>& ctx,
                 K[i] = wilsonK(ctx.params, ctx.pure.p, ctx.pure.T, i);
             }
             OPM_PTFK_TRY(phaseStabilityTest(ctx.pure, ctx.counters, is_single_phase, K, s, z, stable_feed_root));
+            has_feed_root = true;
             if (!is_single_phase) {
                 ++ctx.counters.splitRetries;
                 is_warm_split = false;
@@ -2118,7 +2125,13 @@ OPM_PTFK Status flashScalarAfterStability(Context<Scalar, N>& ctx,
         s.x[vapour] = z;
         s.x[liquid] = z;
         if (!is_negative_flash) {
-            L = liLabel(ctx.params, ctx.pure.T, z);
+            // The root of lower Gibbs energy where the feed has two, Li's label where it has one.
+            if (!has_feed_root) {
+                V<Scalar, N> unused;
+                OPM_PTFK_TRY(feedStableRoot(ctx.pure, z, stable_feed_root, unused));
+            }
+            L = stable_feed_root.hasTwoRoots ? (stable_feed_root.phase == liquid ? Scalar(1.0) : Scalar(0.0))
+                                             : liLabel(ctx.params, ctx.pure.T, z);
         }
     }
     return Status::ok;
@@ -2141,11 +2154,13 @@ OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
     if (is_cold_start) {
         OPM_PTFK_TRY(flashFirst(ctx, K, L, s, z, split_from_flash_first));
     }
-    if (is_cold_start && !split_from_flash_first) {
-        FeedRoot<Scalar> stable_feed_root{liquid, false, Scalar(0)};
+    FeedRoot<Scalar> stable_feed_root{liquid, false, Scalar(0)};
+    const bool stability_tested = is_cold_start && !split_from_flash_first;
+    if (stability_tested) {
         OPM_PTFK_TRY(phaseStabilityTest(ctx.pure, ctx.counters, is_single_phase, K, s, z, stable_feed_root));
     }
-    return flashScalarAfterStability(ctx, z, K, L, s, is_single_phase, is_cold_start, split_from_flash_first);
+    return flashScalarAfterStability(ctx, z, K, L, s, is_single_phase, is_cold_start, split_from_flash_first,
+                                     stability_tested ? &stable_feed_root : nullptr);
 }
 
 /*!
