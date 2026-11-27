@@ -55,6 +55,8 @@ enum class PTFlashTableMode {
  * | OPM_FLASH_OBL_WARM | 0, 1 | 0 | a split from an earlier flash also starts from the table |
  * | OPM_FLASH_OBL_ACCEPT | tolerance | 0 | approx: largest |ln(f_L/f_V)| of an interpolated split |
  * | OPM_FLASH_OBL_INTERP | multilinear, simplex | by size | interpolation; simplex from four components |
+ * | OPM_FLASH_ISAT | tolerance | 0 (off) | in-situ adaptive tabulation of two-phase answers, see PTFlash::solve() |
+ * | OPM_FLASH_ISAT_R0 | fraction | 0.1 | ISAT: initial trust region, a fraction of the index cell |
  * | OPM_FLASH_APPROX_STATS | 0, 1 | 0 | what the options did, on stderr at exit |
  */
 struct PTFlashApproximations
@@ -88,6 +90,16 @@ struct PTFlashApproximations
     //! A P-T flash with a split from an earlier flash (0 < L < 1) starts
     //! from its own ratios; with this, from the table too.
     bool warmStartFromTable = false;
+    //! In-situ adaptive tabulation (Pope 1997) of two-phase answers: the
+    //! largest |ln K| error of a linear prediction that grows a record's
+    //! trust region; zero: off.
+    double isatTolerance = 0.0;
+    //! ISAT: the initial half-widths of a record's trust region, as a
+    //! fraction of the index cell (0.02 in ln p, 1 K, 0.02 in z); zero:
+    //! a record answers only where its prediction was checked.
+    double isatInitial = 0.1;
+    //! ISAT: records per thread before the table is emptied.
+    int isatRecords = 1 << 17;
     //! Report what the options did on stderr.
     bool printStatistics = false;
 
@@ -135,6 +147,12 @@ struct PTFlashApproximations
             settings.margin = std::atof(margin.c_str());
         }
         settings.warmStartFromTable = read("OPM_FLASH_OBL_WARM") == "1";
+        if (const std::string isat = read("OPM_FLASH_ISAT"); !isat.empty()) {
+            settings.isatTolerance = std::atof(isat.c_str());
+        }
+        if (const std::string initial = read("OPM_FLASH_ISAT_R0"); !initial.empty()) {
+            settings.isatInitial = std::atof(initial.c_str());
+        }
         settings.printStatistics = read("OPM_FLASH_APPROX_STATS") == "1";
         return settings;
     }
