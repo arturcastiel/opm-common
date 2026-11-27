@@ -263,3 +263,44 @@ BOOST_AUTO_TEST_CASE(WarmStartNextToItsAnswerFollowsItsDerivatives)
         }
     }
 }
+
+// A warm start from the previous answer and its derivatives: the first-order
+// prediction starts closer than the previous K and L, and the flash still
+// ends at the answer of a cold start.
+BOOST_AUTO_TEST_CASE(PredictedWarmStartReachesTheColdAnswer)
+{
+    constexpr Scalar pressure = 60.e5;
+    constexpr Scalar temperature = 300.0;
+    auto previous = makeColdState(pressure, temperature);
+    BOOST_REQUIRE(!PtFlash::solve(previous, PTFlashMethod::SsiNewton, flashTolerance, 0));
+    for (const Scalar relativeChange : {1e-3, 1e-2, 0.3}) {
+        BOOST_TEST_CONTEXT("relative pressure change " << relativeChange)
+        {
+            const Scalar next_pressure = pressure * (1 + relativeChange);
+            auto cold = makeColdState(next_pressure, temperature);
+            BOOST_REQUIRE(!PtFlash::solve(cold, PTFlashMethod::SsiNewton, flashTolerance, 0));
+
+            std::array<Scalar, numComponents> K;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                K[compIdx] = Opm::getValue(previous.K(compIdx));
+            }
+            auto warm = makeState(next_pressure, temperature, K, Opm::getValue(previous.L()));
+            Opm::FlashStatistics::get().reset();
+            BOOST_REQUIRE(!PtFlash::solve(warm, PTFlashMethod::SsiNewton, flashTolerance, 0));
+            const auto warm_steps = Opm::FlashStatistics::get().ssiIterations;
+
+            auto predicted = makeState(next_pressure, temperature, {1., 1., 1.}, -1.);
+            Opm::FlashStatistics::get().reset();
+            BOOST_REQUIRE(!PtFlash::solve(predicted, previous, PTFlashMethod::SsiNewton,
+                                          flashTolerance, 0));
+            const auto predicted_steps = Opm::FlashStatistics::get().ssiIterations;
+            BOOST_CHECK_EQUAL(Opm::FlashStatistics::get().stabilityTests, 0);
+            BOOST_CHECK_SMALL(Opm::getValue(predicted.L() - cold.L()), 1e-7);
+            BOOST_CHECK_SMALL(predicted.L().derivative(0) - cold.L().derivative(0),
+                              1e-6 * std::abs(cold.L().derivative(0)));
+            if (relativeChange < 0.1) {
+                BOOST_CHECK_LE(predicted_steps, warm_steps);
+            }
+        }
+    }
+}
