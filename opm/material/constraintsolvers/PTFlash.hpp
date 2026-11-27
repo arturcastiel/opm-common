@@ -388,9 +388,14 @@ protected:
                 // A uniform K vector also represents coincident normalised
                 // compositions and can be a trivial fixed point of the
                 // stability trials. Restart from Wilson estimates to obtain an
-                // independent test.
-                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
+                // independent test. Ratios of distinct phases, from a split
+                // that was not proven or from stored ratios with no interior
+                // split, start the trials at the phases the cell had last.
+                const Scalar warm_measure = trivialSolutionMeasure_(K_scalar);
+                if (phases_coincide || !(warm_measure >= 1. && std::isfinite(warm_measure))) {
+                    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
+                    }
                 }
                 trial_ratios = phaseStabilityTest_(
                     is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
