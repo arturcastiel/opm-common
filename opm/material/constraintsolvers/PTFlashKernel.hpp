@@ -1678,6 +1678,47 @@ OPM_PTFK Status newtonComposition(Context<Scalar, N>& ctx,
 #endif
 }
 
+//! Li's pseudo-critical temperature (PTFlash::liPseudoCriticalTemperature_()).
+template <class Scalar, int N>
+OPM_PTFK Scalar liPseudoCriticalTemperature(const Parameters<Scalar, N>& params, const V<Scalar, N>& w)
+{
+    Scalar volume = 0;
+    Scalar weightedTemperature = 0;
+    for (int i = 0; i < N; ++i) {
+        const Scalar share = params.criticalVolume[i] * w[i];
+        volume += share;
+        weightedTemperature += share * params.criticalTemperature[i];
+    }
+    return weightedTemperature / volume;
+}
+
+/*!
+ * \brief PTFlash::keepHeavierPhaseInOilSlot_() for equal phase pressures:
+ *        a split whose vapour slot holds the phase with the higher Li
+ *        pseudo-critical temperature has its phases swapped, L = 1 - L and
+ *        K = y / x of the swapped phases.
+ */
+template <class Scalar, int N>
+OPM_PTFK void keepHeavierPhaseInOilSlot(const Parameters<Scalar, N>& params, V<Scalar, N>& K, Scalar& L,
+                                        Phases<Scalar, N>& s)
+{
+    if (!(L > 0 && L < 1) || phasesCoincide(s)
+        || !(liPseudoCriticalTemperature(params, s.x[vapour]) > liPseudoCriticalTemperature(params, s.x[liquid]))) {
+        return;
+    }
+    const V<Scalar, N> liquid_x = s.x[vapour];
+    const V<Scalar, N> liquid_phi = s.phi[vapour];
+    s.x[vapour] = s.x[liquid];
+    s.phi[vapour] = s.phi[liquid];
+    s.x[liquid] = liquid_x;
+    s.phi[liquid] = liquid_phi;
+    L = 1 - L;
+    for (int i = 0; i < N; ++i) {
+        const Scalar liquid_mole_fraction = s.x[liquid][i];
+        K[i] = liquid_mole_fraction > 0 ? s.x[vapour][i] / liquid_mole_fraction : Scalar(1.0);
+    }
+}
+
 //! PTFlash::flash_2ph(): the two-phase compositions by the requested method.
 template <class Scalar, int N>
 OPM_PTFK Status flash2ph(Context<Scalar, N>& ctx,
@@ -1735,6 +1776,7 @@ OPM_PTFK Status flash2ph(Context<Scalar, N>& ctx,
     if (!math::isfinite(L) || !phaseCompositionsArePhysical(s.x[liquid], s.x[vapour])) {
         return Status::splitNonPhysical;
     }
+    keepHeavierPhaseInOilSlot(ctx.params, K, L, s);
     return Status::ok;
 }
 
@@ -1966,19 +2008,11 @@ OPM_PTFK Status flashFirst(Context<Scalar, N>& ctx,
     return Status::ok;
 }
 
-//! Li's single-phase label (PTFlash::li_single_phase_label_()).
+//! Li's single-phase label (PTFlash::li_single_phase_label_()): liquid below the pseudo-critical temperature.
 template <class Scalar, int N>
 OPM_PTFK Scalar liLabel(const Parameters<Scalar, N>& params, Scalar T, const V<Scalar, N>& z)
 {
-    Scalar sumVz = 0.0;
-    for (int i = 0; i < N; ++i) {
-        sumVz += (params.criticalVolume[i] * z[i]);
-    }
-    Scalar Tc_est = 0.0;
-    for (int i = 0; i < N; ++i) {
-        Tc_est += (params.criticalVolume[i] * params.criticalTemperature[i] * z[i] / sumVz);
-    }
-    return T < Tc_est ? Scalar(1.0) : Scalar(0.0);
+    return T < liPseudoCriticalTemperature(params, z) ? Scalar(1.0) : Scalar(0.0);
 }
 
 /*!
@@ -1992,7 +2026,6 @@ OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
                             Phases<Scalar, N>& s,
                             bool& is_single_phase)
 {
-    bool has_feed_root = false;
     FeedRoot<Scalar> stable_feed_root{liquid, false, Scalar(0)};
     is_single_phase = false;
     bool is_negative_flash = false;
@@ -2004,7 +2037,6 @@ OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
     }
     if (is_cold_start && !split_from_flash_first) {
         OPM_PTFK_TRY(phaseStabilityTest(ctx.pure, ctx.counters, is_single_phase, K, s, z, stable_feed_root));
-        has_feed_root = true;
     }
     if (!is_single_phase && !split_from_flash_first) {
         bool is_warm_split = !is_cold_start;
@@ -2047,7 +2079,6 @@ OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
                 K[i] = wilsonK(ctx.params, ctx.pure.p, ctx.pure.T, i);
             }
             OPM_PTFK_TRY(phaseStabilityTest(ctx.pure, ctx.counters, is_single_phase, K, s, z, stable_feed_root));
-            has_feed_root = true;
             if (!is_single_phase) {
                 ++ctx.counters.splitRetries;
                 is_warm_split = false;
@@ -2066,26 +2097,7 @@ OPM_PTFK Status flashScalar(Context<Scalar, N>& ctx,
         s.x[vapour] = z;
         s.x[liquid] = z;
         if (!is_negative_flash) {
-            FeedRoot<Scalar> root = stable_feed_root;
-            if (!has_feed_root) {
-                V<Scalar, N> unused;
-                OPM_PTFK_TRY(feedStableRoot(ctx.pure, z, root, unused));
-            }
-            if (root.hasTwoRoots) {
-                L = root.phase == liquid ? 1.0 : 0.0;
-            }
-            else {
-                Scalar critical_volume = 0.0;
-                for (int i = 0; i < N; ++i) {
-                    critical_volume += z[i] * ctx.params.criticalVolume[i] / 1.0e3;
-                }
-                if (root.molarVolume > critical_volume) {
-                    L = 0.0;
-                }
-                else {
-                    L = liLabel(ctx.params, ctx.pure.T, z);
-                }
-            }
+            L = liLabel(ctx.params, ctx.pure.T, z);
         }
     }
     return Status::ok;
