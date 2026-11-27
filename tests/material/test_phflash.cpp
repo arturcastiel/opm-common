@@ -1364,6 +1364,40 @@ BOOST_AUTO_TEST_CASE(SinglePhaseStatesF1)
     }
 }
 
+BOOST_AUTO_TEST_CASE(SinglePhaseLabelOnlyF1)
+{
+    // The single-phase states of SinglePhaseStatesF1 carrying their label
+    // alone, without phase compositions: the single-phase iteration starts
+    // from z and is confirmed by the flash at its solution.
+    struct Case
+    {
+        double pressure;
+        std::array<double, 2> z;
+        double Tstar;
+        double label;
+    };
+    const auto cfg = newtonConfigF1(EnthalpyModel::eos_departure);
+    for (const auto& [pressure, z, Tstar, label] : {Case{200e5, f1Z, 350., 1.},
+                                                    Case{10e5, {0.97, 0.03}, 430., 0.}}) {
+        const double hSpec = enthalpyF1(pressure, Tstar, EnthalpyModel::eos_departure, z);
+        for (const double start : {Tstar, Tstar - 15., Tstar + 15.}) {
+            BOOST_TEST_CONTEXT(pressure << " Pa, " << Tstar << " K from " << start << " K") {
+                auto fs = carriedState<FluidSystemF1, EvaluationF1>(pressure, start, z);
+                BOOST_REQUIRE_EQUAL(Opm::getValue(fs.L()), label);
+                for (int compIdx = 0; compIdx < numComponentsF1; ++compIdx) {
+                    for (const auto phaseIdx : {FluidSystemF1::oilPhaseIdx,
+                                                FluidSystemF1::gasPhaseIdx}) {
+                        fs.setMoleFraction(phaseIdx, compIdx, EvaluationF1(0.));
+                    }
+                }
+                BOOST_CHECK(solvedFromSplit<PhFlashF1>(fs, hSpec, cfg));
+                BOOST_CHECK_SMALL(Opm::getValue(fs.temperature(0)) - Tstar, roundTripTolerance);
+                BOOST_CHECK_EQUAL(Opm::getValue(fs.L()), label);
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(PhaseCountChangesF2)
 {
     // At 100 bar the F2 feed is a liquid up to its bubble point between 290
@@ -1477,11 +1511,23 @@ BOOST_AUTO_TEST_CASE(SplitIsNotUsed)
     constexpr double Tstar = 300.;
     const double hDeparture = enthalpyF1(f1Pressure, Tstar, EnthalpyModel::eos_departure);
 
-    // makeInitialState leaves L = 1 with zero phase compositions, which is
-    // not a flashed state.
+    // makeInitialState leaves L = 1 with zero phase compositions: the label
+    // alone starts the single-phase iteration on z, and the flash at its
+    // solution, which runs its stability test, decides. The answer is the
+    // root either way.
+    {
+        auto fs = makeInitialState<FluidSystemF1, EvaluationF1>(f1Pressure, 310., f1Z);
+        BOOST_REQUIRE(PhFlashF1::solve(fs, hDeparture, newtonConfigF1(EnthalpyModel::eos_departure),
+                                       PTFlashMethod::Ssi, ptTolerance, /*eosRegionIdx=*/0, 1));
+        BOOST_CHECK_SMALL(Opm::getValue(fs.temperature(0)) - Tstar, roundTripTolerance);
+    }
+
+    // A state whose phase compositions are neither carried nor those of a
+    // single phase is not used.
     {
         DebugMessages messages;
         auto fs = makeInitialState<FluidSystemF1, EvaluationF1>(f1Pressure, 310., f1Z);
+        fs.setMoleFraction(FluidSystemF1::oilPhaseIdx, 0, EvaluationF1(0.3));
         BOOST_REQUIRE(PhFlashF1::solve(fs, hDeparture, newtonConfigF1(EnthalpyModel::eos_departure),
                                        PTFlashMethod::Ssi, ptTolerance, /*eosRegionIdx=*/0, 1));
         BOOST_CHECK(!messages.contain("incoming phase split"));

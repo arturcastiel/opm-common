@@ -1030,7 +1030,8 @@ private:
      * and y = K x, each normalised. Where splitNewton() converges to a
      * liquid fraction outside (0, 1), singlePhaseNewton() goes on from its
      * temperature. A single-phase state as PTFlash leaves it (L = 0 or 1,
-     * x = y summing to one) starts singlePhaseNewton().
+     * x = y summing to one), or one that carries only that label (x = y = 0),
+     * starts singlePhaseNewton().
      *
      * \return the temperature, with the split where it is two-phase, or
      *         nothing for another incoming state or where the iteration does
@@ -1059,9 +1060,14 @@ private:
         std::optional<SplitSolution> twoPhase;
         if (L == 0.0 || L == 1.0) {
             // PTFlash leaves both phases of a single-phase state at the
-            // overall composition; a state that was not flashed is not used.
+            // overall composition. A state that carries the label alone, with
+            // no phase compositions, starts from z as well: the iteration
+            // reads only z, and the flash at its solution runs its stability
+            // test. Other compositions are not used.
             const Scalar sumX = std::accumulate(x.begin(), x.end(), Scalar(0.0));
-            if (x != y || !(std::abs(sumX - 1.0) <= 1e-6)) {
+            const auto isZero = [](const Scalar w) { return w == 0.0; };
+            const bool labelOnly = std::ranges::all_of(x, isZero) && std::ranges::all_of(y, isZero);
+            if (x != y || !(std::abs(sumX - 1.0) <= 1e-6 || labelOnly)) {
                 return std::nullopt;
             }
             temperature = singlePhaseNewton(fluidState, start, hSpec, tLo, tHi, cfg, eosRegionIdx);
