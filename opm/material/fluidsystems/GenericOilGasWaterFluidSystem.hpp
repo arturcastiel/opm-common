@@ -779,14 +779,22 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         }
 
         // Rejects a region the fluid system does not hold.
+        // Every component property passes through this check, so the throw
+        // is kept out of line and the check itself inlines into the caller.
         static void checkEosRegion_(const unsigned eosRegionIdx)
         {
-            if (eosRegionIdx >= numEosRegions()) {
-                throw std::out_of_range {
-                    fmt::format("EOS region {} is selected, but the fluid system has {}.",
-                                eosRegionIdx + 1, numEosRegions())
-                };
+            if (eosRegionIdx >= numEosRegions()) [[unlikely]] {
+                throwEosRegion_(eosRegionIdx);
             }
+        }
+
+        [[noreturn, gnu::noinline, gnu::cold]]
+        static void throwEosRegion_(const unsigned eosRegionIdx)
+        {
+            throw std::out_of_range {
+                fmt::format("EOS region {} is selected, but the fluid system has {}.",
+                            eosRegionIdx + 1, numEosRegions())
+            };
         }
 
         static const std::vector<ComponentParam>&
