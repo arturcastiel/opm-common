@@ -92,6 +92,10 @@ class PTFlash
     // trivial solution with all equilibrium ratios at one.
     static constexpr Scalar substitutionTolerance = 1e-10;
     static constexpr Scalar trivialSolutionTolerance = 1e-5;
+    // The largest change of a mole fraction or L by the Newton step that
+    // finishes a converged split. A larger one means an ill-conditioned split,
+    // whose converged iterate stands.
+    static constexpr Scalar polishStepLimit = 1e-5;
 
 public:
     /*!
@@ -882,6 +886,10 @@ protected:
 
         case PTFlashMethod::SsiNewton:
             converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, true, flash_tolerance, eosRegionIdx, verbosity);
+            if (converged && !at_endpoint()) {
+                newton_jacobian = polishSplit_(K_scalar, L_scalar, fluid_state_scalar, z_scalar,
+                                               eosRegionIdx);
+            }
             if (!converged && at_endpoint()) {
                 if (verbosity >= 1) {
                     OpmLog::debug("Successive substitution is still at a Rachford-Rice "
@@ -975,6 +983,77 @@ protected:
             }
         }
         return true;
+    }
+
+    /*!
+     * \brief One Newton step from a split that successive substitution has
+     *        converged.
+     *
+     * Substitution stops as soon as \f$\| f^L / f^V - 1 \|\f$ is below the
+     * tolerance. A warm start next to its answer then hands that answer back
+     * unchanged while the state moves by less than the tolerance allows: the
+     * split does not follow its own derivatives, and the caller's Newton
+     * iteration sees the difference. One Newton step squares the remaining
+     * error. Its Jacobian is the one the derivative pass needs at this split,
+     * so the step costs one linear solve. The derivative pass takes it for the
+     * polished split, which lies one tolerance-sized step away. A step larger
+     * than 1e-5 in a mole fraction or L, one that leaves the interior, or a
+     * singular Jacobian keeps the substitution answer.
+     *
+     * \return The composition Jacobian, for the derivative pass of the
+     *         polished split, or nothing when the substitution answer stands.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static std::optional<NewtonJacobian> polishSplit_(ComponentVector& K,
+                                                      typename FlashFluidState::ValueType& L,
+                                                      FlashFluidState& fluid_state,
+                                                      const ComponentVector& z,
+                                                      const unsigned eosRegionIdx)
+    {
+        using UnknownVector = Dune::FieldVector<Scalar, numFlashUnknowns>;
+        fluid_state.setLvalue(L);
+        UnknownVector residual;
+        auto jacobian = compositionJacobian_(fluid_state, eosRegionIdx, &residual);
+        OPM_FLASH_COUNT(newtonIterations);
+        UnknownVector step;
+        try {
+            jacobian.solve(step, residual);
+        }
+        catch (const Dune::FMatrixError&) {
+            return std::nullopt;
+        }
+        if (!(step.infinity_norm() <= polishStepLimit)) {
+            return std::nullopt;
+        }
+        ComponentVector liquid, vapour;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            liquid[compIdx] = fluid_state.moleFraction(oilPhaseIdx, compIdx);
+            vapour[compIdx] = fluid_state.moleFraction(gasPhaseIdx, compIdx);
+            // An absent component stays absent.
+            if (!(z[compIdx] > 0)) {
+                continue;
+            }
+            liquid[compIdx] -= step[compIdx];
+            vapour[compIdx] -= step[compIdx + numComponents];
+            if (!(liquid[compIdx] > 0) || !(vapour[compIdx] > 0)) {
+                return std::nullopt;
+            }
+        }
+        const Scalar liquid_fraction = L - step[numFlashUnknowns - 1];
+        if (!(liquid_fraction > 0 && liquid_fraction < 1)) {
+            return std::nullopt;
+        }
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            fluid_state.setMoleFraction(oilPhaseIdx, compIdx, liquid[compIdx]);
+            fluid_state.setMoleFraction(gasPhaseIdx, compIdx, vapour[compIdx]);
+            if (liquid[compIdx] > 0) {
+                K[compIdx] = vapour[compIdx] / liquid[compIdx];
+                fluid_state.setKvalue(compIdx, K[compIdx]);
+            }
+        }
+        L = liquid_fraction;
+        fluid_state.setLvalue(L);
+        return NewtonJacobian{jacobian, jacobianState_(fluid_state)};
     }
 
     /*!
@@ -1349,6 +1428,42 @@ protected:
                                         max_iterations));
         }
 
+        // Newton stops at the first residual below the tolerance. The step
+        // that residual gives squares it, so it is taken as well when it is
+        // small and keeps the phases positive, as in polishSplit_(). The
+        // coefficients and the Jacobian stay those of the converged iterate,
+        // one tolerance-sized step away.
+        try {
+            jacobian.solve(newton_step, residual);
+            bool keeps_phases_positive = newton_step.infinity_norm() <= polishStepLimit;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (Opm::getValue(z[compIdx]) > 0) {
+                    keeps_phases_positive = keeps_phases_positive
+                        && Opm::getValue(liquid_composition[compIdx]) - newton_step[compIdx] > 0
+                        && Opm::getValue(vapour_composition[compIdx])
+                                - newton_step[compIdx + numComponents]
+                            > 0;
+                }
+            }
+            if (keeps_phases_positive) {
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    liquid_composition[compIdx] -= newton_step[compIdx];
+                    vapour_composition[compIdx] -= newton_step[compIdx + numComponents];
+                    newton_state.setMoleFraction(
+                        FluidSystem::oilPhaseIdx, compIdx, liquid_composition[compIdx]);
+                    newton_state.setMoleFraction(
+                        FluidSystem::gasPhaseIdx, compIdx, vapour_composition[compIdx]);
+                    newton_state.setKvalue(
+                        compIdx, vapour_composition[compIdx] / liquid_composition[compIdx]);
+                }
+                liquid_fraction -= newton_step[num_equations - 1];
+                newton_state.setLvalue(liquid_fraction);
+            }
+        }
+        catch (const Dune::FMatrixError&) {
+            // The converged iterate stands.
+        }
+
         // A small equation residual does not enforce composition bounds. A
         // finite L outside [0, 1] remains a valid negative-flash result.
         if (!std::isfinite(Opm::getValue(liquid_fraction))
@@ -1470,12 +1585,14 @@ protected:
 
     /*!
      * \brief The Jacobian of the newtonComposition_() residuals in
-     *        \f$\mathbf u = (\mathbf x, \mathbf y, L)\f$ at a scalar state.
+     *        \f$\mathbf u = (\mathbf x, \mathbf y, L)\f$ at a scalar state,
+     *        and the residuals themselves into \p residual when given.
      */
     template <typename FlashFluidStateScalar>
     static Dune::FieldMatrix<Scalar, numFlashUnknowns, numFlashUnknowns>
     compositionJacobian_(const FlashFluidStateScalar& fluid_state_scalar,
-                         const unsigned eosRegionIdx)
+                         const unsigned eosRegionIdx,
+                         Dune::FieldVector<Scalar, numFlashUnknowns>* residual = nullptr)
     {
         constexpr std::size_t num_equations = numFlashUnknowns;
         constexpr std::size_t num_flash_unknowns = numFlashUnknowns;
@@ -1529,6 +1646,9 @@ protected:
                         num_flash_unknowns,
                         num_equations>(
             unknown_derivative_state, overall_composition, unknown_jacobian, unknown_residual);
+        if (residual) {
+            *residual = unknown_residual;
+        }
         return unknown_jacobian;
     }
 
