@@ -388,18 +388,23 @@ struct PHFlash {
                 }
 
                 // r and dr/dT; empty where r cannot be evaluated at T.
-                auto evaluateWithSlope = [&](const Scalar T) -> std::optional<SlopedTrial> {
+                // reuseSplit passes a nearby split on with its L (see
+                // WarmStart).
+                auto evaluateWithSlope = [&](const Scalar T,
+                                             const bool reuseSplit) -> std::optional<SlopedTrial> {
                     if (searchWithoutFlash) {
                         return caloricTrial(T);
                     }
                     const auto r = flashedResidual(searchState, SearchEval::createVariable(T, 0),
                                                    hSpec, cfg, warmStart, twoPhaseMethod,
-                                                   ptTolerance, eosRegionIdx, verbosity);
+                                                   ptTolerance, eosRegionIdx, verbosity,
+                                                   reuseSplit);
                     if (!r) {
                         return std::nullopt;
                     }
                     return SlopedTrial{Trial{T, *r},
-                                       slopeAlongFlash(searchState, tLo, tHi, cfg, eosRegionIdx)};
+                                       slopeAlongFlash(searchState, tLo, tHi, cfg, eosRegionIdx),
+                                       warmStart.lastFlashTested()};
                 };
 
                 const auto outcome = newton(evaluateWithSlope, start, tLo, tHi, cfg);
@@ -457,6 +462,8 @@ private:
     {
         Trial trial;
         std::optional<Scalar> slope;
+        //! Whether the flash of the trial ran its stability test.
+        bool stabilityTested = true;
     };
 
     //! Where the Newton stage stopped: the converged temperature, if it
@@ -479,6 +486,15 @@ private:
     //! Limit on one Newton step [K]. A poor slope, at a kink of H(T) or far
     //! from the root, cannot throw a trial across the interval.
     static constexpr Scalar maxNewtonStep = 30.0;
+
+    //! Distance [K] within which a Newton trial takes a converged two-phase
+    //! split on with its L (see WarmStart).
+    static constexpr Scalar splitWindow = 5.0;
+
+    //! A Newton trial reached by a step [K] longer than this takes the split
+    //! on. A shorter step usually precedes convergence; that trial runs the
+    //! stability test (rule 1).
+    static constexpr Scalar splitReuseStep = 0.1;
 
     //! Distance [K] from T of the two states whose enthalpies give dr/dT:
     //! small against the curvature of H(T), large against its round-off. An
@@ -532,6 +548,14 @@ private:
      *      correctness guard. The two ends of the interval are evaluated back
      *      to back, too far apart to seed each other.
      *
+     * The Newton stage on T relaxes rule 1: a trial within splitWindow of a
+     * converged two-phase trial, reached by a step longer than
+     * splitReuseStep, takes its L too and skips the stability test. The
+     * flash goes on to the negative flash, which labels a mixture that has
+     * left the two-phase region as one phase, and PTFlash retests the
+     * stability of a split that collapses onto coincident phases. The
+     * Newton stage converges only on a trial that ran its stability test.
+     *
      * Only a two-phase split with strictly positive x and y is cached
      * (single-phase ratios carry no information, and a zero mole fraction
      * would cache K = 0). The cached ratios are y/x of the converged state;
@@ -543,20 +567,42 @@ private:
             : maxStep(window)
         {}
 
-        //! Seed a flash at T from the cached ratios; false if they do not apply.
+        //! Seed a flash at T from the cached ratios; false if they do not
+        //! apply. With reuseSplit, a converged split within splitWindow also
+        //! passes its L, so that the flash skips its stability test.
         template <class FluidState>
-        bool seed(FluidState& fluidState, const Scalar T) const
+        bool seed(FluidState& fluidState, const Scalar T, const bool reuseSplit = false)
         {
             using ValueType = typename FluidState::ValueType;
 
+            passedSplit = false;
             if (!(valid && std::abs(T - temperature) <= maxStep)) {
                 return false;
             }
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 fluidState.setKvalue(compIdx, ValueType(K[compIdx]));
             }
-            fluidState.setLvalue(ValueType(-1.0)); // rule 1
+            if (reuseSplit && splitReusable && std::abs(T - temperature) <= splitWindow) {
+                OPM_FLASH_COUNT(cacheHits);
+                fluidState.setLvalue(ValueType(liquidFraction));
+                passedSplit = true;
+            }
+            else {
+                fluidState.setLvalue(ValueType(-1.0)); // rule 1
+            }
             return true;
+        }
+
+        //! Whether the last seed passed a split on with its L.
+        bool passedSplitOn() const
+        {
+            return passedSplit;
+        }
+
+        //! Whether the last stored flash ran its stability test.
+        bool lastFlashTested() const
+        {
+            return lastTested;
         }
 
         //! Cache the equilibrium ratios that a two-phase incoming state
@@ -572,18 +618,23 @@ private:
                 valid = K[compIdx] > 0.0 && std::isfinite(K[compIdx]);
             }
             temperature = T;
+            splitReusable = false;
         }
 
-        //! Cache the converged split of a state flashed at T, if it qualifies.
+        //! Cache the converged split of a state flashed at T, if it
+        //! qualifies; tested tells whether the flash ran its stability test.
         template <class FluidState>
-        void store(const FluidState& fluidState, const Scalar T)
+        void store(const FluidState& fluidState, const Scalar T, const bool tested = true)
         {
+            lastTested = tested;
             const Scalar L = getValue(fluidState.L());
             valid = L > 0.0 && L < 1.0;
             if (!valid) {
                 return;
             }
             temperature = T;
+            liquidFraction = L;
+            splitReusable = true;
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 const Scalar x = getValue(
                     fluidState.moleFraction(FluidSystem::oilPhaseIdx, compIdx));
@@ -607,6 +658,10 @@ private:
         bool valid = false;
         std::array<Scalar, numComponents> K{};
         Scalar temperature = 0.0;
+        Scalar liquidFraction = -1.0;
+        bool splitReusable = false;
+        bool passedSplit = false;
+        bool lastTested = true;
     };
 
     /*!
@@ -615,6 +670,7 @@ private:
      *
      * A warm-started flash that fails drops the seed and retries cold. The
      * derivatives that temperature carries are propagated by the flash.
+     * reuseSplit passes a cached split on with its L (see WarmStart).
      *
      * \return r(T), or nothing where the isothermal flash or the enthalpy
      *         throws std::runtime_error or Dune::FMatrixError, or where r is
@@ -629,7 +685,8 @@ private:
                                                  const PTFlashMethod twoPhaseMethod,
                                                  const Scalar ptTolerance,
                                                  const unsigned eosRegionIdx,
-                                                 const int verbosity)
+                                                 const int verbosity,
+                                                 const bool reuseSplit = false)
     {
         using Flash = PTFlash<Scalar, FluidSystem, true>;
         using ValueType = typename FluidState::ValueType;
@@ -639,7 +696,9 @@ private:
         fluidState.setTemperature(temperature);
 
         bool solved = false;
-        if (warmStart.seed(fluidState, T)) {
+        bool tested = true;
+        if (warmStart.seed(fluidState, T, reuseSplit)) {
+            tested = !warmStart.passedSplitOn();
             try {
                 Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
                 solved = true;
@@ -659,8 +718,9 @@ private:
                 }
                 fluidState.setLvalue(ValueType(-1.0));
                 Flash::solve(fluidState, twoPhaseMethod, ptTolerance, eosRegionIdx, verbosity);
+                tested = true;
             }
-            warmStart.store(fluidState, T);
+            warmStart.store(fluidState, T, tested);
 
             const Scalar r = getValue(EnthalpyCalc::mixtureEnthalpy(
                 fluidState, cfg.cpTable, eosRegionIdx, cfg.model)) - hSpec;
@@ -747,8 +807,13 @@ private:
      * it reaches an end of the interval without a sign change, or after
      * cfg.maxIterations.
      *
+     * A trial reached by a step longer than splitReuseStep may take a nearby
+     * split on and skip its stability test (see WarmStart); the iteration
+     * converges only on a trial that ran it, and evaluates the next point
+     * with the test where an untested trial would have converged.
+     *
      * \param evaluate returns r(T) and dr/dT, or nothing where r cannot be
-     *        evaluated
+     *        evaluated; its second argument allows the split to be taken on
      * \return the converged temperature, if any, and the bracket of the
      *         evaluated bounds, if both are
      */
@@ -770,8 +835,11 @@ private:
             return std::nullopt;
         };
 
+        // A trial reached by a long step takes a nearby split on (see
+        // WarmStart); the first takes one from an earlier stage, if any.
+        bool reuseSplit = true;
         for (int iteration = 0; iteration < cfg.maxIterations; ++iteration) {
-            const auto sloped = evaluate(t);
+            const auto sloped = evaluate(t, reuseSplit);
             if (!sloped) {
                 return {std::nullopt, bracket()};
             }
@@ -790,9 +858,21 @@ private:
 
             const bool newtonStep = sloped->slope && *sloped->slope > 0.0;
             const Scalar step = newtonStep ? -trial.residual / *sloped->slope : 0.0;
+            const bool stepConverged = newtonStep && std::abs(step) <= cfg.temperatureTolerance;
+            if (!sloped->stabilityTested
+                && (stepConverged
+                    || (below && above && upper - lower <= cfg.temperatureTolerance)))
+            {
+                // Converge only on a trial that ran its stability test: the
+                // residual of a split taken on differs from that of the full
+                // flash within the tolerance of the isothermal flash.
+                t = stepConverged ? std::clamp(t + step, lower, upper) : t;
+                reuseSplit = false;
+                continue;
+            }
             // The step costs no evaluation and makes the residual at the
             // solution quadratically small rather than of order slope * step.
-            if (newtonStep && std::abs(step) <= cfg.temperatureTolerance) {
+            if (stepConverged) {
                 return {std::clamp(t + step, lower, upper), bracket()};
             }
             if (below && above && upper - lower <= cfg.temperatureTolerance) {
@@ -813,6 +893,7 @@ private:
             if (next == t) {
                 return {std::nullopt, bracket()};
             }
+            reuseSplit = std::abs(next - t) > splitReuseStep;
             t = next;
         }
         return {std::nullopt, bracket()};
@@ -914,7 +995,7 @@ private:
 
         // The composition carries no derivatives, so the slope along the
         // (empty) flash tangent is dH/dT at fixed composition.
-        auto evaluate = [&](const Scalar T) -> std::optional<SlopedTrial> {
+        auto evaluate = [&](const Scalar T, bool /*reuseSplit*/) -> std::optional<SlopedTrial> {
             state.setTemperature(SearchEval(T));
             try {
                 const Scalar r = getValue(EnthalpyCalc::mixtureEnthalpy(
