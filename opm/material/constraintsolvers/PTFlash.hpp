@@ -259,6 +259,10 @@ protected:
         JacobianState state;
     };
 
+    //! The fugacity coefficients of one composition on the cubic roots of
+    //! the oil and of the gas phase, as the equation of state gives them.
+    using RootCoefficients = std::array<Dune::FieldVector<Scalar, numComponents>, numMisciblePhases>;
+
     //! A scalar flash result, with the composition Jacobian when Newton
     //! finished the split.
     struct ScalarFlashResult
@@ -294,15 +298,20 @@ protected:
         const bool is_cold_start = L_scalar <= 0 || L_scalar >= 1;
         // A cold start first tries the split itself; one that lowers the
         // Gibbs energy below the feed's makes the stability test unnecessary.
+        // It leaves the feed on both cubic roots for the stability test.
+        std::optional<RootCoefficients> feed_coefficients;
         const bool split_from_flash_first = is_cold_start
             && flashFirst_(K_scalar, L_scalar, newton_jacobian, fluid_state, z_scalar,
-                           twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
+                           twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity,
+                           feed_coefficients);
+        const RootCoefficients* feed_on_roots
+            = feed_coefficients ? &*feed_coefficients : nullptr;
         if (is_cold_start && !split_from_flash_first) {
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
             }
-            phaseStabilityTest_(
-                is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
+            phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
+                                verbosity, feed_on_roots);
         }
         if (verbosity >= 1) {
             OpmLog::debug(fmt::format("Inputs after stability test are K = [{}], L = [{}], z = [{}], P = {}, and T = {}",
@@ -391,8 +400,8 @@ protected:
                 for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                     K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
                 }
-                phaseStabilityTest_(
-                    is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
+                phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
+                                    eosRegionIdx, verbosity, feed_on_roots);
                 if (!is_single_phase) {
                     OPM_FLASH_COUNT(splitRetries);
                     // Stability found a distinct trial phase and returned a
@@ -570,7 +579,14 @@ protected:
      *        \f$d_i = \ln z_i + \ln\varphi_i(\mathbf z)\f$, on the stable cubic
      *        root of the feed (the lower \f$\sum_i z_i d_i\f$).
      *
+     * The coefficients are those of the equation of state, as the stability
+     * trials use them. A volume translation adds the same term to the plane
+     * and to every phase measured against it, see flashFirst_(), so it does
+     * not change a tangent-plane distance.
+     *
      * \param[out] stable_phase_idx If given, the phase whose root is the stable one.
+     * \param[out] coefficients If given, the coefficients of the feed on both
+     *             roots, 1 for an absent component.
      * \return nothing where a fugacity coefficient is at its clamp
      */
     template <class FlashFluidState, class ComponentVector, class ParamCache>
@@ -578,8 +594,10 @@ protected:
     feedTangentPlane_(const FlashFluidState& fluid_state,
                       const ComponentVector& z,
                       ParamCache& param_cache,
-                      int* stable_phase_idx = nullptr)
+                      int* stable_phase_idx = nullptr,
+                      RootCoefficients* coefficients = nullptr)
     {
+        using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
         using PlaneVector = Dune::FieldVector<Scalar, numComponents>;
         FlashFluidState feed_state = fluid_state;
         for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
@@ -595,12 +613,18 @@ protected:
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 const Scalar z_i = Opm::getValue(z[compIdx]);
                 if (!(z_i > 0.)) {
+                    if (coefficients != nullptr) {
+                        (*coefficients)[phaseIdx][compIdx] = 1.;
+                    }
                     continue;
                 }
                 const Scalar phi = Opm::getValue(
-                    FluidSystem::fugacityCoefficient(feed_state, param_cache, phaseIdx, compIdx));
+                    CubicEOS::computeFugacityCoefficient(feed_state, param_cache, phaseIdx, compIdx));
                 if (!(phi > minFugacityCoefficient && phi < maxFugacityCoefficient)) {
                     return std::nullopt;
+                }
+                if (coefficients != nullptr) {
+                    (*coefficients)[phaseIdx][compIdx] = phi;
                 }
                 phase_plane[compIdx] = std::log(z_i * phi);
                 phase_gibbs += z_i * phase_plane[compIdx];
@@ -650,6 +674,14 @@ protected:
      * call; such a state is most likely still single-phase and goes to the
      * stability test directly.
      *
+     * The phases are measured with the coefficients of the equation of
+     * state, as the feed's tangent plane is: a volume translation adds
+     * \f$-\sum_i z_i s_i B_i\f$ to the Gibbs energy of every split and of the
+     * feed alike, and cancels in the fugacity ratios of the substitution.
+     * An evaluation the equation of state rejects ends the attempt.
+     *
+     * \param[out] feed_coefficients The feed on both cubic roots, where its
+     *             tangent plane was evaluated, for the stability test.
      * \return whether the split was accepted; K, L, the fluid state and the
      *         Newton Jacobian then hold it
      */
@@ -662,10 +694,12 @@ protected:
                             const PTFlashMethod twoPhaseMethod,
                             const Scalar flash_tolerance,
                             const unsigned eosRegionIdx,
-                            const int verbosity)
+                            const int verbosity,
+                            std::optional<RootCoefficients>& feed_coefficients)
     {
         using ValueType = typename FlashFluidState::ValueType;
         using ParamCache = typename FluidSystem::template ParameterCache<ValueType>;
+        using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
 
         // The Gibbs energies of the phases compare only at one pressure.
         if (L == 0. || L == 1.
@@ -697,24 +731,32 @@ protected:
             OPM_FLASH_COUNT(ssiIterations);
             computeLiquidVapor_(fluid_state, trial_L, trial_K, z);
             bool is_clamped = false;
-            for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
-                param_cache.updatePhase(fluid_state, phaseIdx);
-                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    const auto phi = FluidSystem::fugacityCoefficient(
-                        fluid_state, param_cache, phaseIdx, compIdx);
-                    fluid_state.setFugacityCoefficient(phaseIdx, compIdx, phi);
-                    is_clamped = is_clamped || !(Opm::getValue(phi) > minFugacityCoefficient
-                                                 && Opm::getValue(phi) < maxFugacityCoefficient);
+            try {
+                for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
+                    param_cache.updatePhase(fluid_state, phaseIdx);
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        const auto phi = CubicEOS::computeFugacityCoefficient(
+                            fluid_state, param_cache, phaseIdx, compIdx);
+                        fluid_state.setFugacityCoefficient(phaseIdx, compIdx, phi);
+                        is_clamped = is_clamped
+                            || !(Opm::getValue(phi) > minFugacityCoefficient
+                                 && Opm::getValue(phi) < maxFugacityCoefficient);
+                    }
+                }
+                if (!is_clamped && !feed_plane) {
+                    RootCoefficients coefficients;
+                    feed_plane = feedTangentPlane_(incoming_state, z, param_cache, nullptr,
+                                                   &coefficients);
+                    if (feed_plane) {
+                        feed_coefficients = coefficients;
+                    }
                 }
             }
-            if (is_clamped) {
+            catch (const NumericalProblem&) {
                 break;
             }
-            if (!feed_plane) {
-                feed_plane = feedTangentPlane_(incoming_state, z, param_cache);
-                if (!feed_plane) {
-                    break;
-                }
+            if (is_clamped || !feed_plane) {
+                break;
             }
             const auto tangent_plane_distance = [&](const unsigned phaseIdx) {
                 Scalar distance = 0.0;
@@ -907,12 +949,16 @@ protected:
         }
         ParamCache param_cache(eosRegionIdx);
         int stable_phase_idx = static_cast<int>(oilPhaseIdx);
-        feedTangentPlane_(fluid_state, liquid, param_cache, &stable_phase_idx);
+        RootCoefficients liquid_coefficients;
+        const bool has_coefficients = feedTangentPlane_(fluid_state, liquid, param_cache,
+                                                        &stable_phase_idx, &liquid_coefficients)
+                                          .has_value();
         bool is_trivial = false;
         Dune::FieldVector<Scalar, numComponents> trial_composition;
         ValueType trial_sum = 0.0;
         checkStability_(fluid_state, is_trivial, trial_K, trial_composition, trial_sum, liquid,
-                        /*is_vapour_trial=*/false, stable_phase_idx, eosRegionIdx, verbosity);
+                        /*is_vapour_trial=*/false, stable_phase_idx, eosRegionIdx, verbosity,
+                        has_coefficients ? &liquid_coefficients[stable_phase_idx] : nullptr);
         return is_trivial || trial_sum < 1.0 + stabilityTolerance;
     }
 
@@ -931,10 +977,21 @@ protected:
      * \param z The mixture composition.
      * \param eosRegionIdx The reservoir EOS region of the equation of state.
      * \param verbosity Level of debug logging.
+     * \param feed_coefficients If given, the feed on both cubic roots, which
+     *        the trials then do not evaluate again.
      */
     template <class FlashFluidState, class ComponentVector>
-    static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity)
+    static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity,
+                                    const RootCoefficients* feed_coefficients = nullptr)
     {
+        // The trial composition is evaluated on its candidate phase root. The
+        // feed composition supplies the reference fugacities on the opposite
+        // root: liquid for a vapour-like trial, and vapour for a liquid-like one.
+        // This opposite-root choice is an implementation convention, not a
+        // consequence of the tangent-plane equations.
+        const auto feed_on_root = [feed_coefficients](const int phaseIdx) {
+            return feed_coefficients != nullptr ? &(*feed_coefficients)[phaseIdx] : nullptr;
+        };
         OPM_FLASH_COUNT(stabilityTests);
         bool liquid_trial_is_trivial, vapour_trial_is_trivial;
         ComponentVector liquid_trial_composition, vapour_trial_composition;
@@ -953,8 +1010,10 @@ protected:
                         vapour_trial_sum,
                         z,
                         /*is_vapour_trial=*/true,
+                        static_cast<int>(oilPhaseIdx),
                         eosRegionIdx,
-                        verbosity);
+                        verbosity,
+                        feed_on_root(oilPhaseIdx));
         const bool vapour_trial_finds_no_instability
             = (vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial;
 
@@ -969,8 +1028,10 @@ protected:
                         liquid_trial_sum,
                         z,
                         /*is_vapour_trial=*/false,
+                        static_cast<int>(gasPhaseIdx),
                         eosRegionIdx,
-                        verbosity);
+                        verbosity,
+                        feed_on_root(gasPhaseIdx));
         const bool liquid_trial_finds_no_instability
             = (liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial;
 
@@ -1083,34 +1144,12 @@ protected:
      * \param[out] trial_sum The mole number sum \f$S\f$ of the trial phase.
      * \param z The mixture composition.
      * \param is_vapour_trial Whether to grow a vapour-like or liquid-like trial.
+     * \param reference_phase_idx The phase whose cubic root the feed takes as
+     *        the reference of the trial.
      * \param eosRegionIdx The reservoir EOS region of the equation of state.
      * \param verbosity Level of debug logging.
-     */
-    template <class FlashFluidState, class ComponentVector>
-    static void checkStability_(const FlashFluidState& fluid_state,
-                                bool& isTrivial,
-                                ComponentVector& K,
-                                ComponentVector& trial_composition,
-                                typename FlashFluidState::ValueType& trial_sum,
-                                const ComponentVector& z,
-                                bool is_vapour_trial,
-                                const unsigned eosRegionIdx,
-                                int verbosity)
-    {
-        // The trial composition is evaluated on its candidate phase root. The
-        // feed composition supplies the reference fugacities on the opposite
-        // root: liquid for a vapour-like trial, and vapour for a liquid-like one.
-        // This opposite-root choice is an implementation convention, not a
-        // consequence of the tangent-plane equations.
-        const int reference_phase_idx
-            = is_vapour_trial ? static_cast<int>(oilPhaseIdx) : static_cast<int>(gasPhaseIdx);
-        checkStability_(fluid_state, isTrivial, K, trial_composition, trial_sum, z,
-                        is_vapour_trial, reference_phase_idx, eosRegionIdx, verbosity);
-    }
-
-    /*!
-     * \brief checkStability_() with the reference fugacities of the feed on
-     *        the cubic root of phase \p reference_phase_idx.
+     * \param reference_coefficients If given, the fugacity coefficients of the
+     *        feed on that root, which the trial then does not evaluate.
      */
     template <class FlashFluidState, class ComponentVector>
     static void checkStability_(const FlashFluidState& fluid_state,
@@ -1122,7 +1161,9 @@ protected:
                                 bool is_vapour_trial,
                                 const int reference_phase_idx,
                                 const unsigned eosRegionIdx,
-                                int verbosity)
+                                int verbosity,
+                                const Dune::FieldVector<Scalar, numComponents>*
+                                    reference_coefficients = nullptr)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
@@ -1152,11 +1193,15 @@ protected:
             trial_state.setMoleFraction(reference_phase_idx, compIdx, z[compIdx]);
         }
         ParamCache reference_param_cache(eosRegionIdx);
-        reference_param_cache.updatePhase(trial_state, reference_phase_idx);
+        if (reference_coefficients == nullptr) {
+            reference_param_cache.updatePhase(trial_state, reference_phase_idx);
+        }
         ComponentVector reference_fugacities;
         for (int compIdx=0; compIdx<numComponents; ++compIdx){
-            const auto reference_fugacity_coefficient = CubicEOS::computeFugacityCoefficient(
-                trial_state, reference_param_cache, reference_phase_idx, compIdx);
+            const auto reference_fugacity_coefficient = reference_coefficients != nullptr
+                ? (*reference_coefficients)[compIdx]
+                : CubicEOS::computeFugacityCoefficient(
+                      trial_state, reference_param_cache, reference_phase_idx, compIdx);
             trial_state.setFugacityCoefficient(
                 reference_phase_idx, compIdx, reference_fugacity_coefficient);
             reference_fugacities[compIdx] = trial_state.fugacity(reference_phase_idx, compIdx);
