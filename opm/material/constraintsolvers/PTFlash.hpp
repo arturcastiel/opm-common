@@ -1396,42 +1396,57 @@ protected:
           };
 
     /*!
-     * \brief The composition blocks of fugacityDerivatives_() on values, from
-     *        the analytic composition derivatives of the fugacity
-     *        coefficients of the fluid system:
+     * \brief The fugacity rows of fugacityDerivatives_() on values, from the
+     *        analytic derivatives of the fugacity coefficients of the fluid
+     *        system: the composition blocks
      *        \f$A^L = \partial (f^L / p_o) / \partial \mathbf x\f$ and
      *        \f$A^V = \partial (f^V / p_o) / \partial \mathbf y\f$, with
      *        \f$\partial (f_i / p_o) / \partial w_j = (p_\alpha / p_o)\, \phi_i
      *        (\delta_{ij} + w_i\, \partial \ln\phi_i / \partial w_j)\f$
-     *        for the mole fractions \f$\mathbf w\f$ of phase \f$\alpha\f$.
+     *        for the mole fractions \f$\mathbf w\f$ of phase \f$\alpha\f$, and
+     *        the pressure columns of \f$G\f$, with
+     *        \f$\partial f_i / \partial p_\alpha = w_i \phi_i
+     *        (1 + p_\alpha\, \partial \ln\phi_i / \partial p)\f$.
+     *
+     * A null block is not computed. The temperature column is not set.
      */
     template <typename FlashFluidStateScalar>
     static void analyticFugacityJacobians_(const FlashFluidStateScalar& fluid_state_scalar,
                                            const unsigned eosRegionIdx,
-                                           ComponentMatrix& liquid_jacobian,
-                                           ComponentMatrix& vapour_jacobian)
+                                           ComponentMatrix* liquid_jacobian,
+                                           ComponentMatrix* vapour_jacobian,
+                                           FugacityStateColumns* fugacity_state)
     {
         using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
         ParamCache param_cache(eosRegionIdx);
         const Scalar pref = Opm::getValue(fluid_state_scalar.pressure(oilPhaseIdx));
         for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
                                         static_cast<unsigned>(gasPhaseIdx)}) {
+            const bool liquid = phaseIdx == static_cast<unsigned>(oilPhaseIdx);
+            ComponentMatrix* jacobian = liquid ? liquid_jacobian : vapour_jacobian;
             param_cache.updatePhase(fluid_state_scalar, phaseIdx);
             std::array<Scalar, numComponents> coefficients;
             std::array<std::array<Scalar, numComponents>, numComponents> derivatives;
+            std::array<Scalar, numComponents> pressure_derivatives;
             FluidSystem::fugacityCoefficientsAndDerivatives(
-                fluid_state_scalar, param_cache, phaseIdx, coefficients, &derivatives);
-            ComponentMatrix& jacobian
-                = phaseIdx == static_cast<unsigned>(oilPhaseIdx) ? liquid_jacobian : vapour_jacobian;
-            const Scalar pressure_ratio
-                = Opm::getValue(fluid_state_scalar.pressure(phaseIdx)) / pref;
+                fluid_state_scalar, param_cache, phaseIdx, coefficients,
+                jacobian ? &derivatives : nullptr, fugacity_state ? &pressure_derivatives : nullptr);
+            const Scalar pressure = Opm::getValue(fluid_state_scalar.pressure(phaseIdx));
+            const Scalar pressure_ratio = pressure / pref;
             for (unsigned i = 0; i < numComponents; ++i) {
-                const Scalar scaled = pressure_ratio * coefficients[i];
                 const Scalar w = Opm::getValue(fluid_state_scalar.moleFraction(phaseIdx, i));
-                for (unsigned j = 0; j < numComponents; ++j) {
-                    jacobian[i][j] = scaled * w * derivatives[i][j];
+                if (jacobian) {
+                    const Scalar scaled = pressure_ratio * coefficients[i];
+                    for (unsigned j = 0; j < numComponents; ++j) {
+                        (*jacobian)[i][j] = scaled * w * derivatives[i][j];
+                    }
+                    (*jacobian)[i][i] += scaled;
                 }
-                jacobian[i][i] += scaled;
+                if (fugacity_state) {
+                    const Scalar column
+                        = w * coefficients[i] * (1.0 + pressure * pressure_derivatives[i]) / pref;
+                    (*fugacity_state)[i][liquid ? 0 : 1] = liquid ? column : -column;
+                }
             }
         }
     }
@@ -1439,7 +1454,8 @@ protected:
     /*!
      * \brief The fugacity rows of the Jacobians of the flash residuals at a
      *        converged scalar state: \f$G = \partial ((f^L - f^V) / p_o) /
-     *        \partial (p_o, p_g, [T])\f$, and with \p withComposition also
+     *        \partial (p_o, p_g, [T])\f$ (without \p withPressure only its
+     *        temperature column), and with \p withComposition also
      *        \f$A^L = \partial (f^L / p_o) / \partial \mathbf x\f$ and
      *        \f$A^V = \partial (f^V / p_o) / \partial \mathbf y\f$.
      *
@@ -1451,7 +1467,7 @@ protected:
      * N + 2 [N + 3] of the state Jacobian. The entries are those
      * assembleNewton_() gives, to the last bit.
      */
-    template <bool withComposition, typename FlashFluidStateScalar>
+    template <bool withComposition, bool withPressure, typename FlashFluidStateScalar>
     static void fugacityDerivatives_(const FlashFluidStateScalar& fluid_state_scalar,
                                      const unsigned eosRegionIdx,
                                      ComponentMatrix& liquid_jacobian,
@@ -1460,13 +1476,17 @@ protected:
     {
         constexpr int num_composition_vars = withComposition ? numComponents : 0;
         constexpr int pressure_var = num_composition_vars;
-        constexpr int temperature_var = pressure_var + 1;
-        using Eval = DenseAd::Evaluation<Scalar, num_composition_vars + numStateColumns - 1>;
+        constexpr int temperature_var = pressure_var + (withPressure ? 1 : 0);
+        using Eval = DenseAd::Evaluation<Scalar, temperature_var + (isThermal ? 1 : 0)>;
         CompositionalFluidState<Eval, FluidSystem> state;
         for (const int phaseIdx : {static_cast<int>(oilPhaseIdx), static_cast<int>(gasPhaseIdx)}) {
-            state.setPressure(phaseIdx,
-                              Eval::createVariable(Opm::getValue(fluid_state_scalar.pressure(phaseIdx)),
-                                                   pressure_var));
+            const Scalar pressure = Opm::getValue(fluid_state_scalar.pressure(phaseIdx));
+            if constexpr (withPressure) {
+                state.setPressure(phaseIdx, Eval::createVariable(pressure, pressure_var));
+            }
+            else {
+                state.setPressure(phaseIdx, Eval(pressure));
+            }
         }
         if constexpr (isThermal) {
             state.setTemperature(
@@ -1503,8 +1523,10 @@ protected:
             const Eval& vapour_fugacity = state.fugacity(gasPhaseIdx, row);
             const Eval scaled_liquid = liquid_fugacity / pref;
             const Eval scaled_vapour = vapour_fugacity / pref;
-            fugacity_state[row][0] = scaled_liquid.derivative(pressure_var);
-            fugacity_state[row][1] = -scaled_vapour.derivative(pressure_var);
+            if constexpr (withPressure) {
+                fugacity_state[row][0] = scaled_liquid.derivative(pressure_var);
+                fugacity_state[row][1] = -scaled_vapour.derivative(pressure_var);
+            }
             if constexpr (isThermal) {
                 const Eval fugacity_difference = (liquid_fugacity - vapour_fugacity) / pref;
                 fugacity_state[row][2] = fugacity_difference.derivative(temperature_var);
@@ -1674,11 +1696,33 @@ protected:
         ComponentMatrix liquid_jacobian;
         ComponentMatrix vapour_jacobian;
         FugacityStateColumns fugacity_state;
-        if (newton_jacobian && newton_jacobian->state == jacobianState_(fluid_state_scalar)) {
-            // Newton assembled the fugacity rows of dF/du at this state; only
-            // those of dF/ds remain.
-            fugacityDerivatives_<false>(
+        // Newton assembled the fugacity rows of dF/du at this state; only
+        // those of dF/ds remain.
+        const bool reuse_newton
+            = newton_jacobian && newton_jacobian->state == jacobianState_(fluid_state_scalar);
+        if constexpr (hasAnalyticFugacityDerivatives_) {
+            // The fugacity rows of dF/du and the pressure columns of dF/ds on
+            // values; only the temperature column of a thermal flash needs
+            // automatic differentiation.
+            analyticFugacityJacobians_(fluid_state_scalar, eosRegionIdx,
+                                       reuse_newton ? nullptr : &liquid_jacobian,
+                                       reuse_newton ? nullptr : &vapour_jacobian,
+                                       &fugacity_state);
+            if constexpr (isThermal) {
+                fugacityDerivatives_<false, false>(fluid_state_scalar, eosRegionIdx,
+                                                   liquid_jacobian, vapour_jacobian,
+                                                   fugacity_state);
+            }
+        }
+        else if (reuse_newton) {
+            fugacityDerivatives_<false, true>(
                 fluid_state_scalar, eosRegionIdx, liquid_jacobian, vapour_jacobian, fugacity_state);
+        }
+        else {
+            fugacityDerivatives_<true, true>(
+                fluid_state_scalar, eosRegionIdx, liquid_jacobian, vapour_jacobian, fugacity_state);
+        }
+        if (reuse_newton) {
             const auto& jacobian = newton_jacobian->jacobian;
             for (unsigned row = 0; row < numComponents; ++row) {
                 for (unsigned col = 0; col < numComponents; ++col) {
@@ -1686,18 +1730,6 @@ protected:
                     vapour_jacobian[row][col] = -jacobian[numComponents + row][numComponents + col];
                 }
             }
-        }
-        else if constexpr (hasAnalyticFugacityDerivatives_) {
-            // The fugacity rows of dF/du on values; only those of dF/ds need
-            // automatic differentiation.
-            analyticFugacityJacobians_(fluid_state_scalar, eosRegionIdx, liquid_jacobian,
-                                       vapour_jacobian);
-            fugacityDerivatives_<false>(
-                fluid_state_scalar, eosRegionIdx, liquid_jacobian, vapour_jacobian, fugacity_state);
-        }
-        else {
-            fugacityDerivatives_<true>(
-                fluid_state_scalar, eosRegionIdx, liquid_jacobian, vapour_jacobian, fugacity_state);
         }
         setReducedDerivatives_(
             fluid_state_scalar, fluid_state, liquid_jacobian, vapour_jacobian, fugacity_state);

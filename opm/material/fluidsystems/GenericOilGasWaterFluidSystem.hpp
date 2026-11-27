@@ -645,31 +645,42 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          * \brief The fugacity coefficients of all components of an oil or gas
          *        phase on values, as fugacityCoefficient() gives them, and the
          *        derivatives of their logarithms in the mole fractions of the
-         *        phase, see CubicEOS::computeFugacityCoefficientsAndDerivatives().
+         *        phase [and in its pressure], see
+         *        CubicEOS::computeFugacityCoefficientsAndDerivatives().
          *
-         * The translation factor does not depend on the composition.
+         * The translation factor \f$\exp(-s_i B_i)\f$ does not depend on the
+         * composition; it adds \f$-s_i B_i / p\f$ to the pressure derivative,
+         * as \f$B_i\f$ is proportional to the pressure, also for a
+         * coefficient at its limits.
          *
          * \param lnPhiDerivatives Receives \f$\partial \ln\phi_i / \partial x_j\f$
          *                         at [i][j], unless it is null.
+         * \param lnPhiPressureDerivatives Receives \f$\partial \ln\phi_i / \partial p\f$
+         *                                 at i, unless it is null.
          */
         template <class FluidState, class Coefficients, class Derivatives, class ParamCacheEval>
         static void fugacityCoefficientsAndDerivatives(const FluidState& fluidState,
                                                        const ParameterCache<ParamCacheEval>& paramCache,
                                                        unsigned phaseIdx,
                                                        Coefficients& fugCoeffs,
-                                                       Derivatives* lnPhiDerivatives)
+                                                       Derivatives* lnPhiDerivatives,
+                                                       Coefficients* lnPhiPressureDerivatives = nullptr)
         {
             assert(isConsistent());
             assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
                    || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
 
             CubicEOS::computeFugacityCoefficientsAndDerivatives(
-                fluidState, paramCache, phaseIdx, fugCoeffs, lnPhiDerivatives);
+                fluidState, paramCache, phaseIdx, fugCoeffs, lnPhiDerivatives,
+                lnPhiPressureDerivatives);
             for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                const auto translation =
-                    exp(-volumeShift(compIdx, paramCache.eosRegionIndex())
-                        * paramCache.Bi(phaseIdx, compIdx));
+                const Scalar shift = volumeShift(compIdx, paramCache.eosRegionIndex());
+                const auto translation = exp(-shift * paramCache.Bi(phaseIdx, compIdx));
                 fugCoeffs[compIdx] = fugCoeffs[compIdx] * translation;
+                if (lnPhiPressureDerivatives != nullptr && shift != 0.0) {
+                    (*lnPhiPressureDerivatives)[compIdx]
+                        -= shift * paramCache.Bi(phaseIdx, compIdx) / fluidState.pressure(phaseIdx);
+                }
             }
         }
 

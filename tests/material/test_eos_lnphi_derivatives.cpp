@@ -30,6 +30,8 @@
  *        - the coefficients are those of fugacityCoefficient(), bit for bit;
  *        - the derivatives are those automatic differentiation gives, to
  *          1e-10, for every equation of state, on liquid and vapour roots;
+ *        - so are the pressure derivatives, given with the same coefficients
+ *          and composition derivatives;
  *        - the mole-number derivatives formed from them are symmetric and
  *          satisfy the Gibbs-Duhem relation.
  */
@@ -194,6 +196,65 @@ BOOST_AUTO_TEST_CASE(DerivativesAreThoseOfAutomaticDifferentiation)
     }
     FluidSystem::setEosType(EOSType::PR);
     BOOST_TEST_MESSAGE("composition derivatives: largest relative difference to automatic "
+                       "differentiation "
+                       << largestDifference);
+}
+
+BOOST_AUTO_TEST_CASE(PressureDerivativesAreThoseOfAutomaticDifferentiation)
+{
+    using PressureEval = Opm::DenseAd::Evaluation<Scalar, 1>;
+    Scalar largestDifference = 0.0;
+    for (const auto eos : eosTypes) {
+        FluidSystem::setEosType(eos);
+        for (const auto& state : states) {
+            for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                BOOST_TEST_CONTEXT("EoS " << static_cast<int>(eos) << ", p = " << state.pressure
+                                   << ", T = " << state.temperature << ", phase " << phaseIdx) {
+                    std::array<Scalar, numComponents> reference;
+                    Derivatives referenceDerivatives;
+                    analytic(state, phaseIdx, reference, referenceDerivatives);
+
+                    auto fs = fluidState<Scalar>(state);
+                    FluidSystem::ParameterCache<Scalar> cache(eosRegionIdx);
+                    cache.updatePhase(fs, phaseIdx);
+                    std::array<Scalar, numComponents> coefficients;
+                    Derivatives derivatives;
+                    std::array<Scalar, numComponents> pressureDerivatives;
+                    FluidSystem::fugacityCoefficientsAndDerivatives(
+                        fs, cache, phaseIdx, coefficients, &derivatives, &pressureDerivatives);
+
+                    Opm::CompositionalFluidState<PressureEval, FluidSystem> adFs;
+                    for (const auto phase : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                        adFs.setPressure(phase, PressureEval::createVariable(state.pressure, 0));
+                        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                            adFs.setMoleFraction(phase, compIdx, state.composition[compIdx]);
+                        }
+                    }
+                    adFs.setTemperature(PressureEval(state.temperature));
+                    FluidSystem::ParameterCache<PressureEval> adCache(eosRegionIdx);
+                    adCache.updatePhase(adFs, phaseIdx);
+
+                    for (int i = 0; i < numComponents; ++i) {
+                        BOOST_CHECK(sameBits(coefficients[i], reference[i]));
+                        for (int j = 0; j < numComponents; ++j) {
+                            BOOST_CHECK(sameBits(derivatives[i][j], referenceDerivatives[i][j]));
+                        }
+                        const PressureEval lnPhi
+                            = log(FluidSystem::fugacityCoefficient(adFs, adCache, phaseIdx, i));
+                        // p d ln phi / dp is dimensionless.
+                        const Scalar ad = state.pressure * lnPhi.derivative(0);
+                        const Scalar difference
+                            = std::abs(state.pressure * pressureDerivatives[i] - ad)
+                            / std::max(1.0, std::abs(ad));
+                        largestDifference = std::max(largestDifference, difference);
+                        BOOST_CHECK_SMALL(difference, 1e-10);
+                    }
+                }
+            }
+        }
+    }
+    FluidSystem::setEosType(EOSType::PR);
+    BOOST_TEST_MESSAGE("pressure derivatives: largest relative difference to automatic "
                        "differentiation "
                        << largestDifference);
 }

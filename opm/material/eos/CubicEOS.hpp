@@ -166,8 +166,8 @@ public:
     /*!
      * \brief The fugacity coefficients of all components of a phase, as
      *        computeFugacityCoefficient() gives them, and the derivatives
-     *        of their logarithms in the mole fractions of the phase, on
-     *        values.
+     *        of their logarithms in the mole fractions of the phase [and in
+     *        its pressure], on values.
      *
      * The mole fractions are the independent variables, as automatic
      * differentiation in them gives: with \f$S_i = \sum_j A_{ij} x_j\f$,
@@ -184,9 +184,17 @@ public:
      * \f$[0, 1]\f$ does not enter the mixing rule, and a coefficient at its
      * limits has no derivative.
      *
+     * The pressure derivatives are at fixed temperature and composition:
+     * \f$A_{ij}\f$ and \f$B_i\f$ are proportional to the pressure, so
+     * \f$B_i / B\f$ and \f$2 S_i / A - B_i / B\f$ do not move, and
+     * \f$\partial Z / \partial p = -(F_A A + F_B B) / (F_Z p)\f$, or \f$Z / p\f$
+     * at the volume floor.
+     *
      * \param fugCoeffs Receives the coefficient of component i at index i.
      * \param lnPhiDerivatives Receives \f$\partial \ln\phi_i / \partial x_j\f$
      *                         at [i][j], unless it is null.
+     * \param lnPhiPressureDerivatives Receives \f$\partial \ln\phi_i / \partial p\f$
+     *                                 at i, unless it is null.
      *
      * \throws NumericalProblem where computeFugacityCoefficient() does.
      */
@@ -195,7 +203,8 @@ public:
                                                           const Params& params,
                                                           unsigned phaseIdx,
                                                           Coefficients& fugCoeffs,
-                                                          Derivatives* lnPhiDerivatives)
+                                                          Derivatives* lnPhiDerivatives,
+                                                          Coefficients* lnPhiPressureDerivatives = nullptr)
     {
         using Value = typename FluidState::ValueType;
         static_assert(std::is_floating_point_v<Value>,
@@ -245,7 +254,7 @@ public:
             fugCoeffs[compIdx]
                 = std::max(minFugacityCoefficient, std::min(maxFugacityCoefficient, coefficient));
         }
-        if (lnPhiDerivatives == nullptr) {
+        if (lnPhiDerivatives == nullptr && lnPhiPressureDerivatives == nullptr) {
             return;
         }
 
@@ -257,6 +266,26 @@ public:
         const Value FB = (m1 + m2 - 1) * Z * Z
             + (2 * m1 * m2 * B - (m1 + m2) * (2 * B + 1)) * Z - (A + m1 * m2 * (3 * B + 2) * B);
         const bool volumeAtFloor = !(Vm > minMolarVolume);
+        const Value ZB = Z - B;
+        const Value P1 = Z + m1 * B;
+        const Value P2 = Z + m2 * B;
+        const Value Delta = m1 - m2;
+
+        if (lnPhiPressureDerivatives != nullptr) {
+            const Value Zp = volumeAtFloor ? Z / p : -(FA * A + FB * B) / (FZ * p);
+            const Value Bp = B / p;
+            const Value LambdaP = (Zp + m2 * Bp) / P2 - (Zp + m1 * Bp) / P1;
+            const Value betaP = A / (Delta * B) * LambdaP;
+            const Value common = -(Zp - Bp) / ZB;
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                (*lnPhiPressureDerivatives)[compIdx] = limited[compIdx]
+                    ? Value{0.0}
+                    : params.Bi(phaseIdx, compIdx) / B * Zp + common + betaP * gamma[compIdx];
+            }
+        }
+        if (lnPhiDerivatives == nullptr) {
+            return;
+        }
 
         // The mixing rule takes the mole fractions in [0, 1].
         std::array<Value, numComponents> mixed;
@@ -267,10 +296,6 @@ public:
             clamped = clamped || mixed[compIdx] != x;
         }
 
-        const Value ZB = Z - B;
-        const Value P1 = Z + m1 * B;
-        const Value P2 = Z + m2 * B;
-        const Value Delta = m1 - m2;
         const Value Zm1 = Z - 1;
         const Value invA = 1 / A;
         const Value invB = 1 / B;
