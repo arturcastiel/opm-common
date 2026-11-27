@@ -1204,7 +1204,8 @@ protected:
         const int reference_phase_idx
             = is_vapour_trial ? static_cast<int>(oilPhaseIdx) : static_cast<int>(gasPhaseIdx);
         checkStability_(fluid_state, isTrivial, K, trial_composition, trial_sum, z,
-                        is_vapour_trial, reference_phase_idx, eosRegionIdx, verbosity);
+                        is_vapour_trial, reference_phase_idx, eosRegionIdx, verbosity,
+                        stage_cache, feed);
     }
 
     /*!
@@ -1221,7 +1222,9 @@ protected:
                                 bool is_vapour_trial,
                                 const int reference_phase_idx,
                                 const unsigned eosRegionIdx,
-                                int verbosity)
+                                int verbosity,
+                                StageCache<FlashFluidState>* stage_cache = nullptr,
+                                FeedEvaluation<typename FlashFluidState::ValueType>* feed = nullptr)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
