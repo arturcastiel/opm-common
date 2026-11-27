@@ -218,6 +218,17 @@ protected:
     using StageCache =
         typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
 
+    //! The feed's reference fugacity coefficients of one stability trial,
+    //! which the other trial reuses where the feed has the same root.
+    template <class Eval>
+    struct FeedEvaluation
+    {
+        bool valid = false;
+        Eval pressure{};
+        Eval molar_volume{};
+        std::array<Eval, numComponents> coefficients{};
+    };
+
     static constexpr std::size_t numFlashUnknowns = numMisciblePhases * numMiscibleComponents + 1;
     // x, y and L, then both phase pressures and the temperature.
     using JacobianState = std::array<Scalar, numFlashUnknowns + 3>;
@@ -566,6 +577,8 @@ protected:
         typename FlashFluidState::ValueType liquid_trial_sum, vapour_trial_sum;
         ComponentVector vapour_trial_k = K;
         ComponentVector liquid_trial_k = K;
+        // Both trials evaluate the feed; with one real root they share it.
+        FeedEvaluation<typename FlashFluidState::ValueType> feed;
 
         // Grow a vapour-like trial from a liquid reference state.
         if (verbosity == 3 || verbosity == 4) {
@@ -580,7 +593,8 @@ protected:
                         /*is_vapour_trial=*/true,
                         eosRegionIdx,
                         verbosity,
-                        stage_cache);
+                        stage_cache,
+                        &feed);
         const bool vapour_trial_finds_no_instability
             = (vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial;
 
@@ -597,7 +611,8 @@ protected:
                         /*is_vapour_trial=*/false,
                         eosRegionIdx,
                         verbosity,
-                        stage_cache);
+                        stage_cache,
+                        &feed);
         const bool liquid_trial_finds_no_instability
             = (liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial;
 
@@ -724,7 +739,8 @@ protected:
                                 bool is_vapour_trial,
                                 const unsigned eosRegionIdx,
                                 int verbosity,
-                                StageCache<FlashFluidState>* stage_cache = nullptr)
+                                StageCache<FlashFluidState>* stage_cache = nullptr,
+                                FeedEvaluation<typename FlashFluidState::ValueType>* feed = nullptr)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
@@ -766,15 +782,28 @@ protected:
         ParamCache& trial_param_cache = stage_cache ? *stage_cache : *own_param_cache;
 
         // The reference state is the feed: its fugacities do not change while
-        // the trial phase grows, so they are evaluated once.
+        // the trial phase grows, so they are evaluated once. The other trial's
+        // feed has the same coefficients where it is at the same pressure on
+        // the same root: the cubic of the feed has one real root.
         setPhaseMoleFractions_(reference_state, reference_phase_idx, z);
         trial_param_cache.updatePhase(reference_state, reference_phase_idx);
         {
+            const FlashEval& reference_pressure = reference_state.pressure(reference_phase_idx);
+            const FlashEval& reference_volume = trial_param_cache.molarVolume(reference_phase_idx);
             std::array<FlashEval, numComponents> reference_fugacity_coefficients;
-            CubicEOS::computeFugacityCoefficients(reference_state,
-                                                  trial_param_cache,
-                                                  reference_phase_idx,
-                                                  reference_fugacity_coefficients);
+            if (feed != nullptr && feed->valid && feed->pressure == reference_pressure
+                && feed->molar_volume == reference_volume) {
+                reference_fugacity_coefficients = feed->coefficients;
+            } else {
+                CubicEOS::computeFugacityCoefficients(reference_state,
+                                                      trial_param_cache,
+                                                      reference_phase_idx,
+                                                      reference_fugacity_coefficients);
+                if (feed != nullptr) {
+                    *feed = {true, reference_pressure, reference_volume,
+                             reference_fugacity_coefficients};
+                }
+            }
             for (int compIdx=0; compIdx<numComponents; ++compIdx){
                 reference_state.setFugacityCoefficient(
                     reference_phase_idx, compIdx, reference_fugacity_coefficients[compIdx]);
