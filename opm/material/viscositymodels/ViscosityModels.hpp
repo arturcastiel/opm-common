@@ -227,10 +227,11 @@ private:
     // stielThodosLowPressureComponentViscosity_() of a component, from the
     // calling thread's memory of its last value when the temperature has no
     // derivatives and neither it nor the component's constants have changed.
-    // The term costs powers per component and phase, and is the same in every
-    // cell of an isothermal run. Each evaluation type keeps its own memory of
-    // a value computed in that type, so the value is the one the computation
-    // gives, to the last bit.
+    // The term costs four powers per component and phase, and is the same in
+    // every cell of an isothermal run. The value is the one the computation
+    // with LhsEval gives, to the last bit: it is remembered from that
+    // computation, since an evaluation divides by a scalar through its
+    // reciprocal and a scalar computation can differ in the last bit.
     template <class LhsEval>
     static LhsEval componentLowPressureViscosity_(const LhsEval& T,
                                                   const unsigned compIdx,
