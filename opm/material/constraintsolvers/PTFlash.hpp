@@ -2230,7 +2230,8 @@ protected:
      * residual, so that both stop at the same accuracy. The converged
      * iterate then takes the step computed there, without a further
      * evaluation. That Newton's Jacobian at the answer is returned for the
-     * derivative pass.
+     * derivative pass, assembled on values from the analytic derivatives
+     * (analyticCompositionJacobian_()), as the composition Newton returns it.
      *
      * Mole numbers keep both phases present: a split whose answer is a
      * negative flash, with a phase amount below zero, lies outside them.
@@ -2469,7 +2470,9 @@ protected:
         }
         L = liquid_fraction;
         fluid_state.setLvalue(L);
-        return NewtonJacobian{compositionJacobian_(fluid_state, eosRegionIdx),
+        // The Jacobian of the Newton in (x, y, L) at the answer, for the
+        // derivative pass: on values, from the same analytic derivatives.
+        return NewtonJacobian{analyticCompositionJacobian_(fluid_state, eosRegionIdx),
                               jacobianState_(fluid_state)};
     }
 
