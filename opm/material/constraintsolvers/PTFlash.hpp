@@ -429,16 +429,29 @@ protected:
                                   "reassessing phase stability.");
                 }
 
+                // Ratios of distinct phases, from a split that failed, start
+                // the trials at the phases the cell had last. A trial that
+                // grows there proves the instability.
+                const bool warm_trials
+                    = !phases_coincide && logRatioSpread_(K_scalar, z_scalar) >= 1.;
+                if (warm_trials) {
+                    phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
+                                        eosRegionIdx, verbosity, &stage_cache,
+                                        feed_on_roots);
+                }
                 // A uniform K vector also represents coincident normalised
                 // compositions and can be a trivial fixed point of the
                 // stability trials. Restart from Wilson estimates to obtain an
-                // independent test.
-                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
+                // independent test, which also decides a stable result of
+                // the warm trials.
+                if (!warm_trials || is_single_phase) {
+                    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
+                    }
+                    phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
+                                        eosRegionIdx, verbosity, &stage_cache,
+                                        feed_on_roots);
                 }
-                phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
-                                    eosRegionIdx, verbosity, &stage_cache,
-                                    feed_on_roots);
                 if (!is_single_phase) {
                     OPM_FLASH_COUNT(splitRetries);
                     // Stability found a distinct trial phase and returned a
@@ -1143,6 +1156,40 @@ protected:
                 fluid_state.setMoleFraction(phaseIdx, compIdx, values[compIdx]);
             }
         }
+    }
+
+    //! \brief \f$\sum_i (\ln K_i - \overline{\ln K})^2\f$ over the present
+    //!        components: how far ratios move a composition, as a uniform
+    //!        factor does not. Not finite for a ratio that is not positive.
+    template <class ComponentVector>
+    static Scalar logRatioSpread_(const ComponentVector& equilibrium_ratios,
+                                  const ComponentVector& z)
+    {
+        Scalar mean = 0;
+        unsigned present = 0;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!(Opm::getValue(z[compIdx]) > 0)) {
+                continue;
+            }
+            const Scalar ratio = Opm::getValue(equilibrium_ratios[compIdx]);
+            if (!(ratio > 0) || !std::isfinite(ratio)) {
+                return std::numeric_limits<Scalar>::quiet_NaN();
+            }
+            mean += std::log(ratio);
+            ++present;
+        }
+        if (present == 0) {
+            return 0;
+        }
+        mean /= present;
+        Scalar spread = 0;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (Opm::getValue(z[compIdx]) > 0) {
+                const Scalar deviation = std::log(Opm::getValue(equilibrium_ratios[compIdx])) - mean;
+                spread += deviation * deviation;
+            }
+        }
+        return spread;
     }
 
     template <class ComponentVector>
