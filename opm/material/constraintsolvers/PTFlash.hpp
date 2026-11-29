@@ -188,6 +188,47 @@ public:
     } //end solve
 
     /*!
+     * \brief solve(), started from the cell's previous answer and its derivatives.
+     *
+     * \p previous is the result of the cell's last solve(): its values, and
+     * their derivatives with respect to the caller's primary variables, as a
+     * simulator keeps it for its thermodynamic hint. A two-phase answer is
+     * moved to the new state to first order,
+     *
+     * \f[ \mathbf u \approx \mathbf u^{prev}
+     *     + \frac{\partial \mathbf u}{\partial \mathbf v} \Delta \mathbf v,
+     *     \qquad \mathbf u = (\mathbf x, \mathbf y, L), \f]
+     *
+     * where the change of the primary variables \f$\Delta \mathbf v\f$ is the
+     * least-squares solution of
+     * \f$(\partial \mathbf s / \partial \mathbf v)\, \Delta \mathbf v = \Delta \mathbf s\f$
+     * for the change of the state \f$\mathbf s\f$ (phase pressures, [temperature,]
+     * overall composition). The flash then starts warm from \f$K = y / x\f$ and
+     * \f$L\f$ of that prediction and checks it as any warm start. The
+     * prediction is not taken when it leaves the interior or changes a
+     * \f$\ln K_i\f$ by more than one; the flash then starts from the
+     * previous K and L. A single-phase answer hands on its K and L.
+     *
+     * \return Whether the mixture is single-phase.
+     */
+    template <class FluidState>
+    static bool solve(FluidState& fluid_state,
+                      const FluidState& previous,
+                      PTFlashMethod twoPhaseMethod,
+                      Scalar flash_tolerance,
+                      const unsigned eosRegionIdx,
+                      int verbosity = 0)
+    {
+        if (!predictSplit_(fluid_state, previous)) {
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                fluid_state.setKvalue(compIdx, previous.K(compIdx));
+            }
+            fluid_state.setLvalue(previous.L());
+        }
+        return solve(fluid_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
+    }
+
+    /*!
      * \brief Calculates the chemical equilibrium from the component
      *        fugacities in a phase.
      *
@@ -299,6 +340,109 @@ protected:
         bool single_phase;
         std::optional<NewtonJacobian> newton_jacobian;
     };
+
+    /*!
+     * \brief The first-order prediction of solve() with a previous answer:
+     *        K and L of \p fluid_state from it, or false when it is not taken.
+     */
+    template <class FluidState>
+    static bool predictSplit_(FluidState& fluid_state, const FluidState& previous)
+    {
+        using InputEval = typename FluidState::ValueType;
+        constexpr int num_vars = InputEval::numVars;
+        const Scalar previous_L = Opm::getValue(previous.L());
+        if (!(previous_L > 0 && previous_L < 1)) {
+            return false;
+        }
+        Dune::FieldVector<Scalar, numComponents> previous_K;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            previous_K[compIdx] = Opm::getValue(previous.K(compIdx));
+        }
+
+        // The state the flash depends on: the phase pressures, the
+        // temperature of a thermal flash and the overall composition.
+        constexpr int num_state = 2 + (isThermal ? 1 : 0) + numComponents;
+        std::array<InputEval, num_state> next_state, previous_state;
+        next_state[0] = fluid_state.pressure(oilPhaseIdx);
+        next_state[1] = fluid_state.pressure(gasPhaseIdx);
+        previous_state[0] = previous.pressure(oilPhaseIdx);
+        previous_state[1] = previous.pressure(gasPhaseIdx);
+        constexpr int composition_offset = 2 + (isThermal ? 1 : 0);
+        if constexpr (isThermal) {
+            next_state[2] = fluid_state.temperature(0);
+            previous_state[2] = previous.temperature(0);
+        }
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            next_state[composition_offset + compIdx] = fluid_state.moleFraction(compIdx);
+            previous_state[composition_offset + compIdx] = previous.moleFraction(compIdx);
+        }
+
+        // The change of the primary variables by least squares on the state
+        // derivatives; a primary variable the state does not depend on keeps
+        // its value.
+        Dune::FieldMatrix<Scalar, num_vars, num_vars> normal(0.);
+        Dune::FieldVector<Scalar, num_vars> rhs(0.), variable_change(0.);
+        bool changes = false;
+        for (int row = 0; row < num_state; ++row) {
+            const Scalar change
+                = Opm::getValue(next_state[row]) - Opm::getValue(previous_state[row]);
+            changes = changes || change != 0;
+            for (int i = 0; i < num_vars; ++i) {
+                rhs[i] += next_state[row].derivative(i) * change;
+                for (int j = 0; j < num_vars; ++j) {
+                    normal[i][j] += next_state[row].derivative(i) * next_state[row].derivative(j);
+                }
+            }
+        }
+        if (!changes) {
+            return false;
+        }
+        for (int i = 0; i < num_vars; ++i) {
+            if (!(normal[i][i] > 0)) {
+                normal[i][i] = 1;
+                rhs[i] = 0;
+            }
+        }
+        try {
+            normal.solve(variable_change, rhs);
+        }
+        catch (const Dune::FMatrixError&) {
+            return false;
+        }
+        const auto predicted = [&variable_change](const InputEval& value) {
+            Scalar result = Opm::getValue(value);
+            for (int i = 0; i < num_vars; ++i) {
+                result += value.derivative(i) * variable_change[i];
+            }
+            return result;
+        };
+
+        const Scalar liquid_fraction = predicted(previous.L());
+        if (!(liquid_fraction > 0 && liquid_fraction < 1)) {
+            return false;
+        }
+        Dune::FieldVector<Scalar, numComponents> K;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            if (!(Opm::getValue(fluid_state.moleFraction(compIdx)) > 0)) {
+                K[compIdx] = previous_K[compIdx];
+                continue;
+            }
+            const Scalar liquid = predicted(previous.moleFraction(oilPhaseIdx, compIdx));
+            const Scalar vapour = predicted(previous.moleFraction(gasPhaseIdx, compIdx));
+            if (!(liquid > 0 && vapour > 0)) {
+                return false;
+            }
+            K[compIdx] = vapour / liquid;
+            if (!(std::abs(std::log(K[compIdx] / previous_K[compIdx])) <= 1)) {
+                return false;
+            }
+        }
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            fluid_state.setKvalue(compIdx, K[compIdx]);
+        }
+        fluid_state.setLvalue(liquid_fraction);
+        return true;
+    }
 
     //! flash_solve_scalar(), also returning the composition Jacobian when
     //! Newton finished the split.
