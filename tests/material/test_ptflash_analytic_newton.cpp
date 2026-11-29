@@ -30,11 +30,15 @@
  *        automatic differentiation.
  *
  *        The same fluid system without the analytic derivatives makes the
- *        flash iterate Newton with automatic differentiation. Both flashes
- *        must succeed or fail on the same states, find the same phase state
- *        and the same split to round-off, for a three- and a six-component
- *        mixture, cold and from the previous split, by Newton alone and by
- *        substitution followed by Newton.
+ *        flash iterate Newton with automatic differentiation. Both Newton
+ *        solves in (x, y, L), from the same previous split, must succeed or
+ *        fail together and find the same split to round-off. Both flashes,
+ *        cold and from the previous split, by Newton alone and by
+ *        substitution followed by Newton, must succeed or fail on the same
+ *        states and find the same phase state and split to the flash
+ *        tolerance: with the analytic derivatives an interior split takes the
+ *        Gibbs-energy Newton in the vapour mole numbers instead. For a three-
+ *        and a six-component mixture.
  */
 #include "config.h"
 
@@ -64,8 +68,11 @@ using Scalar = double;
 using PTFlashMethod = Opm::PTFlashMethod;
 constexpr unsigned eosRegionIdx = 0;
 constexpr Scalar flashTolerance = 1e-8;
-// Largest difference of x, y and L between the two Newton solves.
+// Largest difference of x, y and L between the two Newton solves in (x, y, L).
 constexpr Scalar splitTolerance = 1e-10;
+// Largest difference of x, y and L between the two flashes, which may end in
+// different Newton methods, each at the flash tolerance.
+constexpr Scalar flashSplitTolerance = 1e-6;
 
 using ThreeComponentFluid = Opm::GenericOilGasWaterFluidSystem<Scalar, 3, false>;
 using SixComponentFluid = Opm::GenericOilGasWaterFluidSystem<Scalar, 6, false>;
@@ -85,6 +92,7 @@ class ExposedPtFlash : public Opm::PTFlash<Scalar, FluidSystem>
 
 public:
     using Base::hasAnalyticFugacityDerivatives_;
+    using Base::newtonComposition_;
 };
 
 static_assert(ExposedPtFlash<ThreeComponentFluid>::hasAnalyticFugacityDerivatives_);
@@ -195,6 +203,48 @@ Split<FluidSystem::numComponents> flash(Opm::CompositionalFluidState<Scalar, Flu
     return split;
 }
 
+// Newton in (x, y, L) alone, from the state's ratios and liquid fraction.
+template <class Flash, class FluidSystem>
+Split<FluidSystem::numComponents> newton(Opm::CompositionalFluidState<Scalar, FluidSystem> fs)
+{
+    constexpr int numComponents = FluidSystem::numComponents;
+    Split<numComponents> split;
+    Dune::FieldVector<Scalar, numComponents> K, z;
+    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+        K[compIdx] = fs.K(compIdx);
+        z[compIdx] = fs.moleFraction(compIdx);
+    }
+    Scalar L = fs.L();
+    try {
+        Flash::newtonComposition_(K, L, fs, z, flashTolerance, eosRegionIdx, /*verbosity=*/0,
+                                  /*gibbs=*/false);
+        split.solved = true;
+    } catch (const Opm::NumericalProblem&) {
+        return split;
+    } catch (const Dune::FMatrixError&) {
+        return split;
+    }
+    split.singlePhase = false;
+    split.L = L;
+    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+        split.x[compIdx] = fs.moleFraction(FluidSystem::oilPhaseIdx, compIdx);
+        split.y[compIdx] = fs.moleFraction(FluidSystem::gasPhaseIdx, compIdx);
+        split.K[compIdx] = K[compIdx];
+    }
+    return split;
+}
+
+template <int numComponents>
+Scalar splitDifference(const Split<numComponents>& a, const Split<numComponents>& b)
+{
+    Scalar difference = std::abs(a.L - b.L);
+    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+        difference = std::max({difference, std::abs(a.x[compIdx] - b.x[compIdx]),
+                               std::abs(a.y[compIdx] - b.y[compIdx])});
+    }
+    return difference;
+}
+
 template <class FluidSystem>
 void compareNewtons(const std::vector<std::vector<Scalar>>& compositions,
                     const std::vector<Scalar>& pressures,
@@ -203,6 +253,8 @@ void compareNewtons(const std::vector<std::vector<Scalar>>& compositions,
     using Analytic = Opm::PTFlash<Scalar, FluidSystem>;
     using Automatic = Opm::PTFlash<Scalar, AutomaticFluidSystem<FluidSystem>>;
     constexpr int numComponents = FluidSystem::numComponents;
+    int newtonSplits = 0;
+    Scalar newtonLargest = 0.0;
     for (const auto method : {PTFlashMethod::Newton, PTFlashMethod::SsiNewton}) {
         int twoPhase = 0;
         int failed = 0;
@@ -222,6 +274,19 @@ void compareNewtons(const std::vector<std::vector<Scalar>>& compositions,
                             = makeState<FluidSystem>(pressure + 3.0e5, temperature, z, &cold);
                         results.emplace_back(flash<Analytic>(warmState, method),
                                              flash<Automatic>(warmState, method));
+                        if (method == PTFlashMethod::Newton) {
+                            const auto analytic
+                                = newton<ExposedPtFlash<FluidSystem>>(warmState);
+                            const auto automatic
+                                = newton<ExposedPtFlash<AutomaticFluidSystem<FluidSystem>>>(warmState);
+                            BOOST_CHECK_EQUAL(analytic.solved, automatic.solved);
+                            if (analytic.solved && automatic.solved) {
+                                ++newtonSplits;
+                                const Scalar difference = splitDifference(analytic, automatic);
+                                BOOST_CHECK_LE(difference, splitTolerance);
+                                newtonLargest = std::max(newtonLargest, difference);
+                            }
+                        }
                     }
                     for (const auto& [analytic, automatic] : results) {
                         BOOST_CHECK_EQUAL(analytic.solved, automatic.solved);
@@ -234,13 +299,8 @@ void compareNewtons(const std::vector<std::vector<Scalar>>& compositions,
                             continue;
                         }
                         ++twoPhase;
-                        Scalar difference = std::abs(analytic.L - automatic.L);
-                        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                            difference = std::max({difference,
-                                                   std::abs(analytic.x[compIdx] - automatic.x[compIdx]),
-                                                   std::abs(analytic.y[compIdx] - automatic.y[compIdx])});
-                        }
-                        BOOST_CHECK_LE(difference, splitTolerance);
+                        const Scalar difference = splitDifference(analytic, automatic);
+                        BOOST_CHECK_LE(difference, flashSplitTolerance);
                         largest = std::max(largest, difference);
                     }
                 }
@@ -251,6 +311,9 @@ void compareNewtons(const std::vector<std::vector<Scalar>>& compositions,
                            << " failed by both, largest difference " << largest);
         BOOST_CHECK(twoPhase > 0);
     }
+    BOOST_TEST_MESSAGE(numComponents << " components, Newton in (x, y, L): " << newtonSplits
+                       << " splits, largest difference " << newtonLargest);
+    BOOST_CHECK(newtonSplits > 0);
 }
 
 } // anonymous namespace
