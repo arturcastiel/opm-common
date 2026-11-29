@@ -923,7 +923,9 @@ private:
      * A trial reached by a step longer than splitReuseStep may take a nearby
      * split on and skip its stability test (see WarmStart); the iteration
      * converges only on a trial that ran it, and evaluates the next point
-     * with the test where an untested trial would have converged.
+     * with the test where an untested trial would have converged, and the
+     * same point with the test where it would have stopped at an end of the
+     * interval.
      *
      * \param evaluate returns r(T) and dr/dT, or nothing where r cannot be
      *        evaluated; its second argument allows the split to be taken on
@@ -1008,6 +1010,14 @@ private:
             next = std::clamp(next, t - stepLimit, t + stepLimit);
             next = std::clamp(next, lower, upper);
             if (next == t) {
+                if (!sloped->stabilityTested) {
+                    // The step points past an end of the interval from a
+                    // split taken on: its residual differs from that of the
+                    // full flash within the tolerance of the isothermal
+                    // flash, which decides here.
+                    reuseSplit = false;
+                    continue;
+                }
                 return {std::nullopt, bracket()};
             }
             if (limited && !(below && above)) {
