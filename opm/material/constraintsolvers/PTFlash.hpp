@@ -2095,18 +2095,6 @@ protected:
         return active_components >= 2 && isTrivialSolution_(equilibrium_ratios);
     }
 
-    //! Whether the fluid system gives, with the fugacity coefficients of a
-    //! phase on values, the derivatives of their logarithms in the phase
-    //! mole fractions; see gibbsNewtonComposition_().
-    static constexpr bool hasFugacityDerivatives_
-        = requires(const CompositionalFluidState<Scalar, FluidSystem>& fluid_state,
-                   const typename FluidSystem::template ParameterCache<Scalar>& param_cache,
-                   std::array<Scalar, numComponents>& coefficients,
-                   std::array<std::array<Scalar, numComponents>, numComponents>& derivatives) {
-              FluidSystem::fugacityCoefficientsAndDerivatives(
-                  fluid_state, param_cache, 0u, coefficients, derivatives);
-          };
-
     /*!
      * \brief Solves \f$(H + s\,\mathrm{diag}(d))\,\Delta = r\f$ for the
      *        leading n x n block, by Cholesky factorisation of the lower
@@ -2298,8 +2286,8 @@ protected:
                 Vector coefficients;
                 FluidSystem::fugacityCoefficientsAndDerivatives(
                     fluid_state, param_cache, phaseIdx, coefficients,
-                    phaseIdx == static_cast<unsigned>(oilPhaseIdx) ? liquid_derivatives
-                                                                   : vapour_derivatives);
+                    phaseIdx == static_cast<unsigned>(oilPhaseIdx) ? &liquid_derivatives
+                                                                   : &vapour_derivatives);
                 for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                     fluid_state.setFugacityCoefficient(phaseIdx, compIdx, coefficients[compIdx]);
                 }
@@ -2482,7 +2470,7 @@ protected:
 
         // Newton in the vapour mole numbers where the fluid system gives the
         // composition derivatives and the start is a split.
-        if constexpr (hasFugacityDerivatives_
+        if constexpr (hasAnalyticFugacityDerivatives_
                       && std::is_same_v<typename FlashFluidState::ValueType, Scalar>) {
             const ComponentVector start_K = K;
             const auto start_L = L;
