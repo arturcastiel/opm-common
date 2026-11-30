@@ -608,16 +608,21 @@ protected:
                     // on a stationary point barely below its tangent plane;
                     // its ratios are then close to one, and Newton can collapse
                     // the split onto the feed. Wilson's ratios, farther from
-                    // one, are the last start.
-                    if (!try_solve_split([](const auto&) {})) {
+                    // one, are then the last start. Substitution alone does
+                    // not collapse the split this way.
+                    const auto retry_failed = [](const auto& error) {
+                        OPM_THROW_NOLOG(
+                            NumericalProblem,
+                            fmt::format("Two-phase flash retry failed after stability "
+                                        "analysis: {}",
+                                        error.what()));
+                    };
+                    if (twoPhaseMethod == PTFlashMethod::Ssi) {
+                        try_solve_split(retry_failed);
+                    }
+                    else if (!try_solve_split([](const auto&) {})) {
                         K_scalar = wilson_K;
-                        try_solve_split([](const auto& error) {
-                            OPM_THROW_NOLOG(
-                                NumericalProblem,
-                                fmt::format("Two-phase flash retry failed after stability "
-                                            "analysis: {}",
-                                            error.what()));
-                        });
+                        try_solve_split(retry_failed);
                     }
                     const bool retry_at_endpoint = L_scalar == 0 || L_scalar == 1;
                     classify_negative_flash();
