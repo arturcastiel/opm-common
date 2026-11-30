@@ -253,10 +253,10 @@ public:
      *
      * The stages are:
      * -# for a cold start not labelled single-phase (\f$L\f$ outside
-     *    \f$[0, 1]\f$), a few substitution steps of the split from the
-     *    incoming ratios, see flashFirst_(); a split below the Gibbs energy
-     *    of the feed proves it unstable, is finished and skips the stages up
-     *    to the last;
+     *    \f$[0, 1]\f$) whose ratios are not Wilson's estimate, a few
+     *    substitution steps of the split from them, see flashFirst_(); a
+     *    split below the Gibbs energy of the feed proves it unstable, is
+     *    finished and skips the stages up to the last;
      * -# a stability test when the state does not already carry a two-phase
      *    split (\f$L \le 0\f$ or \f$L \ge 1\f$), which either declares the
      *    mixture single-phase or returns starting equilibrium ratios; each
@@ -869,7 +869,11 @@ protected:
      * stability test from the incoming ratios, as without this step. An
      * incoming \f$L\f$ of 0 or 1 is a single-phase result of the previous
      * call; such a state is most likely still single-phase and goes to the
-     * stability test directly.
+     * stability test directly. So does a start from Wilson's estimate, which
+     * knows nothing of the state's split: a single phase pays for an attempt
+     * from it and runs the test anyway. The attempt pays from the ratios of a
+     * split nearby, such as a caller's previous answer passed with
+     * \f$L = -1\f$.
      *
      * The phases are measured with the coefficients of the equation of
      * state, as the feed's tangent plane is: a volume translation adds
@@ -901,6 +905,15 @@ protected:
         // The Gibbs energies of the phases compare only at one pressure.
         if (L == 0. || L == 1.
             || fluid_state.pressure(oilPhaseIdx) != fluid_state.pressure(gasPhaseIdx)) {
+            return false;
+        }
+        // Wilson's estimate knows nothing of this state's split.
+        bool wilson_ratios = true;
+        for (int compIdx = 0; compIdx < numComponents && wilson_ratios; ++compIdx) {
+            wilson_ratios = !(Opm::getValue(z[compIdx]) > 0.)
+                || K[compIdx] == fluid_state.wilsonK_(compIdx, eosRegionIdx);
+        }
+        if (wilson_ratios) {
             return false;
         }
         const FlashFluidState incoming_state = fluid_state;

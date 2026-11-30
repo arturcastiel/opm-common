@@ -34,7 +34,9 @@
  * That split also lies below the Gibbs energy of the feed, which proves the
  * feed unstable, but its own liquid is unstable: the water-rich split has a
  * Gibbs energy lower by 0.052 RT. The stability test of the feed finds the
- * water-rich split.
+ * water-rich split. From Wilson's ratios the flash tests stability first;
+ * from ratios next to them it tries the split first and reaches the other
+ * split, which the stability test of its liquid replaces.
  */
 #include "config.h"
 
@@ -98,32 +100,35 @@ BOOST_AUTO_TEST_CASE(ColdFlashEndsOnTheStableSplit)
     const Scalar z[numComponents] = {0.48332520820349184, 0.46196719448606804, 0.054707597310439976};
 
     for (const auto method : {Opm::PTFlashMethod::SsiNewton, Opm::PTFlashMethod::Ssi, Opm::PTFlashMethod::Newton}) {
-        BOOST_TEST_CONTEXT("method " << Opm::ptFlashMethodToString(method))
-        {
-            FluidState fs;
-            for (unsigned phaseIdx = 0; phaseIdx < FluidSystem::numPhases; ++phaseIdx) {
-                fs.setPressure(phaseIdx, Evaluation::createVariable(p, 0));
-            }
-            fs.setTemperature(T);
-            Evaluation last = 1.0;
-            for (int compIdx = 0; compIdx < numComponents - 1; ++compIdx) {
-                const auto zc = Evaluation::createVariable(z[compIdx], compIdx + 1);
-                fs.setMoleFraction(compIdx, zc);
-                last -= zc;
-            }
-            fs.setMoleFraction(numComponents - 1, last);
-            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                fs.setKvalue(compIdx, fs.wilsonK_(compIdx, 0));
-            }
-            fs.setLvalue(-1.0);
+        for (const Scalar ratioFactor : {1.0, 1.0 + 1e-6}) {
+            BOOST_TEST_CONTEXT("method " << Opm::ptFlashMethodToString(method)
+                               << ", Wilson's ratios times " << ratioFactor)
+            {
+                FluidState fs;
+                for (unsigned phaseIdx = 0; phaseIdx < FluidSystem::numPhases; ++phaseIdx) {
+                    fs.setPressure(phaseIdx, Evaluation::createVariable(p, 0));
+                }
+                fs.setTemperature(T);
+                Evaluation last = 1.0;
+                for (int compIdx = 0; compIdx < numComponents - 1; ++compIdx) {
+                    const auto zc = Evaluation::createVariable(z[compIdx], compIdx + 1);
+                    fs.setMoleFraction(compIdx, zc);
+                    last -= zc;
+                }
+                fs.setMoleFraction(numComponents - 1, last);
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    fs.setKvalue(compIdx, ratioFactor * fs.wilsonK_(compIdx, 0));
+                }
+                fs.setLvalue(-1.0);
 
-            const bool single = PtFlash::solve(fs, method, 1e-8, /*eosRegionIdx=*/0, 0);
+                const bool single = PtFlash::solve(fs, method, 1e-8, /*eosRegionIdx=*/0, 0);
 
-            BOOST_CHECK(!single);
-            // The water-rich liquid; the other stationary split has L = 0.588.
-            BOOST_CHECK_SMALL(Opm::getValue(fs.L()) - 0.0481294890, 1e-6);
-            BOOST_CHECK_GT(Opm::getValue(fs.moleFraction(FluidSystem::oilPhaseIdx, 2)), 0.999);
-            BOOST_CHECK_SMALL(Opm::getValue(fs.moleFraction(FluidSystem::gasPhaseIdx, 2)) - 0.00691607, 1e-6);
+                BOOST_CHECK(!single);
+                // The water-rich liquid; the other stationary split has L = 0.588.
+                BOOST_CHECK_SMALL(Opm::getValue(fs.L()) - 0.0481294890, 1e-6);
+                BOOST_CHECK_GT(Opm::getValue(fs.moleFraction(FluidSystem::oilPhaseIdx, 2)), 0.999);
+                BOOST_CHECK_SMALL(Opm::getValue(fs.moleFraction(FluidSystem::gasPhaseIdx, 2)) - 0.00691607, 1e-6);
+            }
         }
     }
 }
