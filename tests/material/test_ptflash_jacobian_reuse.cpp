@@ -31,11 +31,14 @@
  *        Jacobian at the converged state, so the derivative pass takes it
  *        from there instead of assembling it again.
  *
- *        The tests check that the reused Jacobian is exactly the one the
- *        derivative pass would assemble, so the derivatives do not change by
- *        a single bit, and that a Jacobian from any other state is not used:
- *        after the phases are swapped into the other slots, or after the state
- *        moved by one unit in the last place.
+ *        The tests check that the reused Jacobian is the composition Jacobian
+ *        at that state, to round-off (Newton keeps the pure-component
+ *        parameters of the equation of state on values, which the derivative
+ *        pass differentiates in pressure), that the derivatives agree to
+ *        round-off with those the derivative pass assembles itself, and that
+ *        a Jacobian from any other state is not used: after the phases are
+ *        swapped into the other slots, or after the state moved by one unit in
+ *        the last place.
  */
 #include "config.h"
 
@@ -50,6 +53,7 @@
 
 #include <opm/common/Exceptions.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <optional>
@@ -83,6 +87,7 @@ public:
     using Base::NewtonJacobian;
     using Base::compositionJacobian_;
     using Base::flashScalar_;
+    using Base::phaseCompositionJacobian_;
     using Base::jacobianState_;
     using Base::updateDerivatives_;
 };
@@ -154,14 +159,39 @@ FluidState withDerivatives(const ScalarFluidState& scalar,
     return fs;
 }
 
-// Bitwise equality of value and derivatives.
-bool identical(const Evaluation& a, const Evaluation& b)
+// Equal to round-off: Newton's Jacobian, with the pure-component parameters
+// on values, and the one the derivative pass assembles, with them
+// differentiated in pressure, agree to about 1e-14 but not bit for bit.
+bool close(const Scalar a, const Scalar b)
 {
-    if (a.value() != b.value()) {
+    return std::abs(a - b) <= 1e-12 * std::max({std::abs(a), std::abs(b), Scalar{1e-2}});
+}
+
+// Entry by entry to round-off of the largest entry of its row.
+template <class Matrix>
+bool closeMatrix(const Matrix& a, const Matrix& b)
+{
+    for (std::size_t row = 0; row < a.N(); ++row) {
+        Scalar scale = 0.0;
+        for (std::size_t col = 0; col < a.M(); ++col) {
+            scale = std::max({scale, std::abs(a[row][col]), std::abs(b[row][col])});
+        }
+        for (std::size_t col = 0; col < a.M(); ++col) {
+            if (std::abs(a[row][col] - b[row][col]) > 1e-12 * scale) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool closeEvaluation(const Evaluation& a, const Evaluation& b)
+{
+    if (!close(a.value(), b.value())) {
         return false;
     }
     for (int i = 0; i < Evaluation::numVars; ++i) {
-        if (a.derivative(i) != b.derivative(i)) {
+        if (!close(a.derivative(i), b.derivative(i))) {
             return false;
         }
     }
@@ -170,11 +200,12 @@ bool identical(const Evaluation& a, const Evaluation& b)
 
 bool sameFlashDerivatives(const FluidState& a, const FluidState& b)
 {
-    bool same = identical(a.L(), b.L());
+    bool same = closeEvaluation(a.L(), b.L());
     for (const auto phaseIdx : {oilPhaseIdx, gasPhaseIdx}) {
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
             same = same
-                && identical(a.moleFraction(phaseIdx, compIdx), b.moleFraction(phaseIdx, compIdx));
+                && closeEvaluation(a.moleFraction(phaseIdx, compIdx),
+                                   b.moleFraction(phaseIdx, compIdx));
         }
     }
     return same;
@@ -272,12 +303,18 @@ BOOST_AUTO_TEST_CASE(ReusedJacobianGivesTheSameDerivatives)
                                 == ExposedPtFlash::jacobianState_(result.scalar);
                         if (reusable) {
                             ++reused;
-                            // The Newton Jacobian is the one the derivative
-                            // pass would assemble, to the last bit.
+                            // The Newton Jacobian is the composition
+                            // Jacobian at this state: to the last bit the
+                            // per-phase one Newton iterates with, to
+                            // round-off that of 2N + 1 automatic derivatives.
+                            const auto perPhase
+                                = ExposedPtFlash::phaseCompositionJacobian_(result.scalar,
+                                                                            /*eosRegionIdx=*/0);
+                            BOOST_CHECK(result.newtonJacobian->jacobian == perPhase);
                             const auto assembled
                                 = ExposedPtFlash::compositionJacobian_(result.scalar,
                                                                        /*eosRegionIdx=*/0);
-                            BOOST_CHECK(result.newtonJacobian->jacobian == assembled);
+                            BOOST_CHECK(closeMatrix(result.newtonJacobian->jacobian, assembled));
                         }
                         const auto reusing
                             = withDerivatives(result.scalar, result.state, result.newtonJacobian);

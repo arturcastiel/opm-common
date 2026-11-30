@@ -42,18 +42,26 @@
 
 #include <cassert>
 #include <stdexcept>
+#include <type_traits>
 
 namespace Opm {
 
 /*!
  * \ingroup Fluidsystems
  * \brief Specifies the parameter cache used by the SPE-5 fluid system.
+ *
+ * \tparam PureScalar The type of the pure-component parameters of the
+ *         equation of state, see CubicEOSParams: a plain floating-point type
+ *         for a fluid state whose values carry automatic derivatives in the
+ *         phase compositions only, at a constant pressure and temperature.
+ *         updatePhase() then throws std::logic_error where the pressure or the
+ *         temperature has a nonzero derivative.
  */
-template <class Scalar, class FluidSystem>
+template <class Scalar, class FluidSystem, class PureScalar = Scalar>
 class PTFlashParameterCache
-    : public Opm::ParameterCacheBase<PTFlashParameterCache<Scalar, FluidSystem> >
+    : public Opm::ParameterCacheBase<PTFlashParameterCache<Scalar, FluidSystem, PureScalar> >
 {
-    using ThisType = PTFlashParameterCache<Scalar, FluidSystem>;
+    using ThisType = PTFlashParameterCache<Scalar, FluidSystem, PureScalar>;
     using ParentType = Opm::ParameterCacheBase<ThisType>;
     using CubicEOS = Opm::CubicEOS<Scalar, FluidSystem>;
 
@@ -74,10 +82,10 @@ class PTFlashParameterCache
 
 public:
     //! The cached parameters for the oil phase
-    using OilPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, oilPhaseIdx>;
+    using OilPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, oilPhaseIdx, PureScalar>;
 
     //! The cached parameters for the gas phase
-    using GasPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, gasPhaseIdx>;
+    using GasPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, gasPhaseIdx, PureScalar>;
 
     /*!
      * \brief Create a cache for the equation of state of a reservoir EOS region.
@@ -189,7 +197,7 @@ public:
         };
     }
 
-    Scalar Bi(unsigned phaseIdx, unsigned compIdx) const
+    PureScalar Bi(unsigned phaseIdx, unsigned compIdx) const
     {
         switch (phaseIdx)
         {
@@ -232,7 +240,7 @@ public:
      * \param compIdx The component phase of interest
      * \param compJIdx Additional component index
      */
-    Scalar aCache(unsigned phaseIdx, unsigned compIdx, unsigned compJIdx) const
+    PureScalar aCache(unsigned phaseIdx, unsigned compIdx, unsigned compJIdx) const
     {
         switch (phaseIdx)
         {
@@ -351,8 +359,19 @@ protected:
     template <class FluidState>
     void updatePure_(const FluidState& fluidState, unsigned phaseIdx)
     {
-        Scalar T = decay<Scalar>(fluidState.temperature(phaseIdx));
-        Scalar p = decay<Scalar>(fluidState.pressure(phaseIdx));
+        if constexpr (!std::is_same_v<PureScalar, Scalar>) {
+            // The derivatives of the pure-component parameters are dropped.
+            const auto& temperature = fluidState.temperature(phaseIdx);
+            const auto& pressure = fluidState.pressure(phaseIdx);
+            for (int idx = 0; idx < pressure.size(); ++idx) {
+                if (temperature.derivative(idx) != 0.0 || pressure.derivative(idx) != 0.0) {
+                    throw std::logic_error("The pure-component parameters are values, but the "
+                                           "pressure or the temperature has a derivative");
+                }
+            }
+        }
+        PureScalar T = decay<PureScalar>(fluidState.temperature(phaseIdx));
+        PureScalar p = decay<PureScalar>(fluidState.pressure(phaseIdx));
 
         switch (phaseIdx)
         {
@@ -434,7 +453,7 @@ protected:
         const Scalar RT_p = Constants<Scalar>::R * T / p;
 
         for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
-            const Scalar b = decay<Scalar>(Bi(phaseIdx, compIdx)) * RT_p;
+            const Scalar b = Bi(phaseIdx, compIdx) * RT_p;
             shift += decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx))
                    * FluidSystem::volumeShift(compIdx, eosRegionIdx_) * b;
         }

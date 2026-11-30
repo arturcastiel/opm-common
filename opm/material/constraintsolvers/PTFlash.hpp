@@ -1450,6 +1450,29 @@ protected:
     using FugacityStateColumns = Dune::FieldMatrix<Scalar, numComponents, numStateColumns>;
 
     /*!
+     * \brief The parameter cache of an evaluation with automatic derivatives
+     *        of type \p Eval: with \p constantState (pressure and temperature
+     *        without derivatives) one that keeps the pure-component
+     *        parameters on values, where the fluid system offers it, since
+     *        they depend on pressure and temperature only.
+     */
+    template <class Eval, bool constantState>
+    static auto parameterCacheType_()
+    {
+        if constexpr (constantState
+                      && requires(const CompositionalFluidState<Eval, FluidSystem>& state,
+                                  const typename FluidSystem::template ParameterCache<Eval, Scalar>&
+                                      cache) {
+                             FluidSystem::fugacityCoefficient(state, cache, 0u, 0u);
+                         }) {
+            return std::type_identity<typename FluidSystem::template ParameterCache<Eval, Scalar>>{};
+        }
+        else {
+            return std::type_identity<typename FluidSystem::template ParameterCache<Eval>>{};
+        }
+    }
+
+    /*!
      * \brief The fugacity rows of the Jacobians of the flash residuals at a
      *        converged scalar state: \f$G = \partial ((f^L - f^V) / p_o) /
      *        \partial (p_o, p_g, [T])\f$, and with \p withComposition also
@@ -1466,8 +1489,10 @@ protected:
      * withTemperature the temperature column of a thermal flash is zero;
      * without \p withPressure \p fugacity_state is not computed, as in
      * Newton, which evaluates each phase with the N derivatives of its own
-     * mole fractions only. \p fugacity_coefficients, unless null, receives
-     * the fugacity coefficients of both phases.
+     * mole fractions only: then the pure-component parameters, which depend
+     * on pressure and temperature only, stay on values where the fluid
+     * system allows it (parameterCacheType_()). \p fugacity_coefficients,
+     * unless null, receives the fugacity coefficients of both phases.
      */
     template <bool withComposition, bool withPressure, bool withTemperature,
               typename FlashFluidStateScalar>
@@ -1510,7 +1535,8 @@ protected:
             state.setMoleFraction(oilPhaseIdx, compIdx, liquid_mole_fraction);
             state.setMoleFraction(gasPhaseIdx, compIdx, vapour_mole_fraction);
         }
-        using ParamCache = typename FluidSystem::template ParameterCache<Eval>;
+        using ParamCache =
+            typename decltype(parameterCacheType_<Eval, !withPressure && !withTemperature>())::type;
         ParamCache param_cache(eosRegionIdx);
         for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
             param_cache.updatePhase(state, phaseIdx);

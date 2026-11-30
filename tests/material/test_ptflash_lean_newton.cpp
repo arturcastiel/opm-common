@@ -33,10 +33,12 @@
  *        same composition Jacobian and the same residual to the last bit, and
  *        Newton the same iterates. The reference Newton here is the loop of
  *        newtonComposition_() with every unknown an automatic-differentiation
- *        variable and the Jacobian of assembleNewton_(). Both must succeed or
- *        fail together and give the same split and the same Jacobian at the
- *        answer, bit for bit, for a three- and a six-component mixture, from
- *        Wilson's ratios and from perturbed splits.
+ *        variable and the Jacobian of assembleNewton_(), with the parameter
+ *        cache the flash takes at a constant pressure and temperature. Both
+ *        must succeed or fail together and give the same split and the same
+ *        Jacobian at the answer, bit for bit, for a three- and a
+ *        six-component mixture, from Wilson's ratios and from perturbed
+ *        splits.
  */
 #include "config.h"
 
@@ -79,10 +81,10 @@ class ExposedPtFlash : public Opm::PTFlash<Scalar, FluidSystem>
 
 public:
     using Base::assembleNewton_;
-    using Base::compositionJacobian_;
     using Base::computeLiquidVapor_;
     using Base::newtonComposition_;
     using Base::newtonResidual_;
+    using Base::parameterCacheType_;
     using Base::phaseCompositionJacobian_;
     using Base::phaseCompositionsArePhysical_;
     using Base::phasesCoincide_;
@@ -162,7 +164,8 @@ struct Outcome
 
 // The flash unknowns as automatic-differentiation variables, each phase
 // evaluated with 2N + 1 derivatives, as newtonComposition_() did before it
-// evaluated each phase in its own mole fractions only.
+// evaluated each phase in its own mole fractions only; the parameter cache is
+// the flash's at a constant pressure and temperature.
 template <class FluidSystem>
 struct AutomaticNewton
 {
@@ -177,7 +180,9 @@ struct AutomaticNewton
     std::vector<Eval> y = std::vector<Eval>(numComponents);
     Eval liquidFraction;
     EvalState state;
-    typename FluidSystem::template ParameterCache<Eval> cache{eosRegionIdx};
+    using Cache = typename decltype(ExposedPtFlash<FluidSystem>::template
+                                        parameterCacheType_<Eval, true>())::type;
+    Cache cache{eosRegionIdx};
 
     explicit AutomaticNewton(const ScalarState<FluidSystem>& fs)
     {
@@ -358,8 +363,6 @@ void checkAssembly(const ScalarState<FluidSystem>& fs, const ComponentVector<Flu
             BOOST_CHECK_EQUAL(jacobian[row][col], automaticJacobian[row][col]);
         }
     }
-    // compositionJacobian_() is the same assembly.
-    BOOST_CHECK(Flash::compositionJacobian_(fs, eosRegionIdx) == automaticJacobian);
 }
 
 template <class FluidSystem>
