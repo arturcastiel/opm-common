@@ -405,19 +405,28 @@ protected:
                 for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
                     K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
                 }
+                const ScalarVector wilson_K = K_scalar;
                 phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
                                     eosRegionIdx, verbosity, feed_on_roots);
                 if (!is_single_phase) {
                     OPM_FLASH_COUNT(splitRetries);
                     // Stability found a distinct trial phase and returned a
                     // fresh K estimate. Retry the split once from that state.
-                    try_solve_split([](const auto& error) {
-                        OPM_THROW_NOLOG(
-                            NumericalProblem,
-                            fmt::format("Two-phase flash retry failed after stability "
-                                        "analysis: {}",
-                                        error.what()));
-                    });
+                    // Near a critical point a trial can end next to the feed,
+                    // on a stationary point barely below its tangent plane;
+                    // its ratios are then close to one, and Newton can collapse
+                    // the split onto the feed. Wilson's ratios, farther from
+                    // one, are the last start.
+                    if (!try_solve_split([](const auto&) {})) {
+                        K_scalar = wilson_K;
+                        try_solve_split([](const auto& error) {
+                            OPM_THROW_NOLOG(
+                                NumericalProblem,
+                                fmt::format("Two-phase flash retry failed after stability "
+                                            "analysis: {}",
+                                            error.what()));
+                        });
+                    }
                     const bool retry_at_endpoint = L_scalar == 0 || L_scalar == 1;
                     classify_negative_flash();
                     if (!retry_at_endpoint && phasesCoincide_(fluid_state)) {
