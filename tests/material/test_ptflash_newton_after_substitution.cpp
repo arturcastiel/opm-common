@@ -34,7 +34,9 @@
  * substitution, while Newton's residual, the fugacity differences scaled by
  * the pressure, is already 3e-9. Accepting that start leaves L 1.5e-6 from
  * the converged split. The split of an independent Peng-Robinson flash
- * converged to 1e-14 in ln K has L = 0.490115058.
+ * converged to 1e-14 in ln K has L = 0.490115058. The fluid system with the
+ * analytic derivatives of ln phi takes the Newton in the vapour mole numbers;
+ * without them the Newton in (x, y, L) runs.
  */
 #include "config.h"
 
@@ -50,6 +52,7 @@
 
 #include <array>
 #include <cmath>
+#include <tuple>
 
 using Scalar = double;
 using FluidSystem = Opm::GenericOilGasWaterFluidSystem<Scalar, 2, false>;
@@ -80,21 +83,30 @@ struct Fixture
     }
 };
 
+// The same fluid system without the analytic derivatives of ln phi.
+struct AutomaticFluidSystem : public FluidSystem
+{
+    template <class... Args>
+    static void fugacityCoefficientsAndDerivatives(Args&&...) = delete;
+};
+
 } // anonymous namespace
 
 BOOST_GLOBAL_FIXTURE(Fixture);
 
-BOOST_AUTO_TEST_CASE(NewtonFinishesUnconvergedSubstitution)
+using FluidSystems = std::tuple<FluidSystem, AutomaticFluidSystem>;
+
+BOOST_AUTO_TEST_CASE_TEMPLATE(NewtonFinishesUnconvergedSubstitution, System, FluidSystems)
 {
-    using ScalarFluidState = Opm::CompositionalFluidState<Scalar, FluidSystem>;
-    using Flash = Opm::PTFlash<Scalar, FluidSystem>;
+    using ScalarFluidState = Opm::CompositionalFluidState<Scalar, System>;
+    using Flash = Opm::PTFlash<Scalar, System>;
     constexpr Scalar pressure = 39330508.474576272;
     constexpr std::array<Scalar, numComponents> z{0.9, 0.1};
     constexpr std::array<Scalar, numComponents> K{1.04172343046, 0.690361804562};
 
     ScalarFluidState fs;
-    fs.setPressure(FluidSystem::oilPhaseIdx, pressure);
-    fs.setPressure(FluidSystem::gasPhaseIdx, pressure);
+    fs.setPressure(System::oilPhaseIdx, pressure);
+    fs.setPressure(System::gasPhaseIdx, pressure);
     fs.setTemperature(327.11864448581349);
     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
         fs.setMoleFraction(compIdx, z[compIdx]);
@@ -113,10 +125,10 @@ BOOST_AUTO_TEST_CASE(NewtonFinishesUnconvergedSubstitution)
     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
         BOOST_TEST_CONTEXT("component " << compIdx)
         {
-            const Scalar ratio = fs.fugacityCoefficient(FluidSystem::oilPhaseIdx, compIdx)
-                * fs.moleFraction(FluidSystem::oilPhaseIdx, compIdx)
-                / (fs.fugacityCoefficient(FluidSystem::gasPhaseIdx, compIdx)
-                   * fs.moleFraction(FluidSystem::gasPhaseIdx, compIdx));
+            const Scalar ratio = fs.fugacityCoefficient(System::oilPhaseIdx, compIdx)
+                * fs.moleFraction(System::oilPhaseIdx, compIdx)
+                / (fs.fugacityCoefficient(System::gasPhaseIdx, compIdx)
+                   * fs.moleFraction(System::gasPhaseIdx, compIdx));
             BOOST_CHECK_SMALL(ratio - 1.0, 1e-8);
         }
     }
