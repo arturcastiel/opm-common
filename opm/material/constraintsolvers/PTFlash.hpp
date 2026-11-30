@@ -2200,10 +2200,16 @@ protected:
                     converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity, stage_cache,
                                                                    /*extrapolate=*/true);
                 };
+                // Substitution measures each fugacity ratio, Newton the
+                // fugacity differences scaled by the pressure. A component
+                // with a small fugacity can pass the second while it fails
+                // the first, so Newton takes at least one step from the point
+                // substitution did not accept.
                 try {
                     newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
                                                          z_scalar, flash_tolerance, eosRegionIdx,
-                                                         verbosity);
+                                                         verbosity, /*gibbs=*/true,
+                                                         /*takes_a_step=*/true);
                     converged = true;
                 }
                 catch (const NumericalProblem& error) {
@@ -2658,6 +2664,10 @@ protected:
      * (analyticCompositionJacobian_()). The convergence test follows its
      * assembly, so the Jacobian returned belongs to the converged state.
      *
+     * \param takes_a_step Whether the start must be refined by at least one
+     *        step even where its residual already passes the test. The
+     *        Gibbs-energy Newton takes the step at its converged iterate,
+     *        the start included, in any case.
      * \throws NumericalProblem when Newton does not converge.
      */
     template <class FlashFluidState, class ComponentVector>
@@ -2668,7 +2678,8 @@ protected:
                                    const Scalar tolerance,
                                    const unsigned eosRegionIdx,
                                    int verbosity,
-                                   const bool gibbs = true) -> NewtonJacobian
+                                   const bool gibbs = true,
+                                   const bool takes_a_step = false) -> NewtonJacobian
     {
         constexpr std::size_t num_equations = numMisciblePhases * numMiscibleComponents + 1;
         constexpr std::size_t num_unknowns = numMisciblePhases * numMiscibleComponents + 1;
@@ -2699,7 +2710,7 @@ protected:
                 L = start_L;
                 try {
                     return newtonComposition_(K, L, fluid_state, z, tolerance, eosRegionIdx,
-                                              verbosity, /*gibbs=*/false);
+                                              verbosity, /*gibbs=*/false, takes_a_step);
                 }
                 catch (const NumericalProblem&) {
                 }
@@ -2841,7 +2852,7 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug(fmt::format(" newton residual is {}", residual_norm));
             }
-            converged = residual_norm < tolerance;
+            converged = residual_norm < tolerance && (iteration > 0 || !takes_a_step);
             if (converged) {
                 break;
             }
