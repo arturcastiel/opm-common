@@ -1844,10 +1844,15 @@ protected:
                     }
                     converged = successiveSubstitutionComposition_(K_scalar, L_scalar, fluid_state_scalar, z_scalar, false, flash_tolerance, eosRegionIdx, verbosity);
                 };
+                // Substitution measures each fugacity ratio, Newton the
+                // fugacity differences scaled by the pressure. A component
+                // with a small fugacity can pass the second while it fails
+                // the first, so Newton takes at least one step from the point
+                // substitution did not accept.
                 try {
                     newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
                                                          z_scalar, flash_tolerance, eosRegionIdx,
-                                                         verbosity);
+                                                         verbosity, /*takes_a_step=*/true);
                     converged = true;
                 }
                 catch (const NumericalProblem& error) {
@@ -1959,6 +1964,8 @@ protected:
      * the unknowns. The convergence test follows its assembly, so the
      * Jacobian returned belongs to the converged state.
      *
+     * \param takes_a_step Whether the start must be refined by at least one
+     *        step even where its residual already passes the test.
      * \throws NumericalProblem when Newton does not converge.
      */
     template <class FlashFluidState, class ComponentVector>
@@ -1968,7 +1975,8 @@ protected:
                                    const ComponentVector& z,
                                    const Scalar tolerance,
                                    const unsigned eosRegionIdx,
-                                   int verbosity) -> NewtonJacobian
+                                   int verbosity,
+                                   const bool takes_a_step = false) -> NewtonJacobian
     {
         constexpr std::size_t num_equations = numMisciblePhases * numMiscibleComponents + 1;
         constexpr std::size_t num_unknowns = numMisciblePhases * numMiscibleComponents + 1;
@@ -2072,7 +2080,7 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug(fmt::format(" newton residual is {}", residual.two_norm()));
             }
-            converged = residual.two_norm() < tolerance;
+            converged = residual.two_norm() < tolerance && (iteration > 0 || !takes_a_step);
             if (converged) {
                 break;
             }
