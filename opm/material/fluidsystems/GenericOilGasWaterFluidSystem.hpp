@@ -637,14 +637,50 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
 
             const auto fugCoeff =
                 CubicEOS::computeFugacityCoefficient(fluidState, paramCache, phaseIdx, compIdx);
+            return decay<LhsEval>(translated_(fugCoeff, paramCache, phaseIdx, compIdx));
+        }
+
+        /*!
+         * \brief fugacityCoefficient() of every component of a phase, with the
+         *        terms of the equation of state that the components share
+         *        evaluated once.
+         */
+        template <class FluidState, class ParamCacheEval, class PureEval>
+        static void fugacityCoefficients(const FluidState& fluidState,
+                                         const ParameterCache<ParamCacheEval, PureEval>& paramCache,
+                                         unsigned phaseIdx,
+                                         std::array<typename FluidState::ValueType, numComponents>& coefficients)
+        {
+            using LhsEval = typename FluidState::ValueType;
+            if (waterEnabled && phaseIdx == static_cast<unsigned int>(waterPhaseIdx)) {
+                coefficients.fill(LhsEval(0.0));
+                return;
+            }
+
+            assert(isConsistent());
+            assert(phaseIdx < numPhases);
+
+            CubicEOS::computeFugacityCoefficients(fluidState, paramCache, phaseIdx, coefficients);
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                coefficients[compIdx] = translated_(coefficients[compIdx], paramCache, phaseIdx, compIdx);
+            }
+        }
+
+        //! A fugacity coefficient times the volume-translation factor of its
+        //! component, exp(-s_c B_c).
+        template <class Value, class ParamCache>
+        static Value translated_(const Value& coefficient,
+                                 const ParamCache& paramCache,
+                                 unsigned phaseIdx,
+                                 unsigned compIdx)
+        {
             // Without a shift the factor is exp(-0) = 1.
             const Scalar shift = volumeShift(compIdx, paramCache.eosRegionIndex());
             if (shift == 0.0) {
-                return decay<LhsEval>(fugCoeff);
+                return coefficient;
             }
             const auto translation = exp(-shift * paramCache.Bi(phaseIdx, compIdx));
-
-            return decay<LhsEval>(fugCoeff * translation);
+            return coefficient * translation;
         }
 
         // TODO: the following interfaces are needed by function checkFluidSystem()

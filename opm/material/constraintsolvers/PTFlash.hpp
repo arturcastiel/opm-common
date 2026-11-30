@@ -1547,14 +1547,23 @@ protected:
         ParamCache param_cache(eosRegionIdx);
         for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
             param_cache.updatePhase(state, phaseIdx);
+            // All coefficients of the phase at once where the fluid system
+            // offers it: the terms the components share are evaluated once.
+            std::array<Eval, numComponents> coefficients;
+            if constexpr (requires { FluidSystem::fugacityCoefficients(state, param_cache, 0u,
+                                                                       coefficients); }) {
+                FluidSystem::fugacityCoefficients(state, param_cache, phaseIdx, coefficients);
+            }
+            else {
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    coefficients[compIdx]
+                        = FluidSystem::fugacityCoefficient(state, param_cache, phaseIdx, compIdx);
+                }
+            }
             for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                state.setFugacityCoefficient(
-                    phaseIdx,
-                    compIdx,
-                    FluidSystem::fugacityCoefficient(state, param_cache, phaseIdx, compIdx));
+                state.setFugacityCoefficient(phaseIdx, compIdx, coefficients[compIdx]);
                 if (fugacity_coefficients) {
-                    (*fugacity_coefficients)[phaseIdx][compIdx]
-                        = state.fugacityCoefficient(phaseIdx, compIdx).value();
+                    (*fugacity_coefficients)[phaseIdx][compIdx] = coefficients[compIdx].value();
                 }
             }
         }
