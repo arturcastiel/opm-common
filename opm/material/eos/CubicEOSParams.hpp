@@ -116,12 +116,12 @@ public:
         FlashEval newB = 0;
         for (unsigned compIIdx = 0; compIIdx < numComponents; ++compIIdx) {
             const FlashEval moleFracI = fs.moleFraction(phaseIdx, compIIdx);
-            FlashEval xi = max(0.0, min(1.0, moleFracI));
+            FlashEval xi = max(min(moleFracI, 1.0), 0.0);
             Valgrind::CheckDefined(xi);
 
             for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
                 const FlashEval moleFracJ = fs.moleFraction(phaseIdx, compJIdx );
-                FlashEval xj = max(0.0, min(1.0, moleFracJ));
+                FlashEval xj = max(min(moleFracJ, 1.0), 0.0);
                 Valgrind::CheckDefined(xj);
 
                 // Calculate A
@@ -129,7 +129,7 @@ public:
             }
 
             // Calculate B
-            newB += max(0.0, xi) * Bi(compIIdx);
+            newB += max(xi, 0.0) * Bi(compIIdx);
         }
 
         // check once after the double loop rather than on every accumulation step

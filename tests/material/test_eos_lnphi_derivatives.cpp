@@ -29,7 +29,9 @@
  *        equation-of-state fugacity coefficients in the phase mole fractions:
  *        - the coefficients are those of fugacityCoefficient(), bit for bit;
  *        - the derivatives are those automatic differentiation gives, to
- *          1e-10, for every equation of state, on liquid and vapour roots;
+ *          1e-10, for every equation of state, on liquid and vapour roots,
+ *          also for a component absent from the phase, where the mixing rule
+ *          clamps the mole fraction at 0;
  *        - so are the pressure derivatives, given with the same coefficients
  *          and composition derivatives;
  *        - the mole-number derivatives formed from them are symmetric and
@@ -118,6 +120,7 @@ const std::vector<State> states {
     {300e5, 450.0, {0.6, 0.3, 0.1}},
     {80e5, 250.0, {0.9, 0.05, 0.05}},
     {5e5, 400.0, {0.01, 0.98, 0.01}},
+    {200e5, 400.0, {0.8, 0.2, 0.0}},
 };
 
 template <class Value>
