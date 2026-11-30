@@ -181,7 +181,7 @@ struct AutomaticNewton
     Eval liquidFraction;
     EvalState state;
     using Cache = typename decltype(ExposedPtFlash<FluidSystem>::template
-                                        parameterCacheType_<Eval, true>())::type;
+                                        parameterCacheType_<Eval, 0>())::type;
     Cache cache{eosRegionIdx};
 
     explicit AutomaticNewton(const ScalarState<FluidSystem>& fs)

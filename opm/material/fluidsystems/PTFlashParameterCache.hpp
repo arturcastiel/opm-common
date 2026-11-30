@@ -53,9 +53,12 @@ namespace Opm {
  * \tparam PureScalar The type of the pure-component parameters of the
  *         equation of state, see CubicEOSParams: a plain floating-point type
  *         for a fluid state whose values carry automatic derivatives in the
- *         phase compositions only, at a constant pressure and temperature.
- *         updatePhase() then throws std::logic_error where the pressure or the
- *         temperature has a nonzero derivative.
+ *         phase compositions only, at a constant pressure and temperature;
+ *         an evaluation in the first variables of Scalar where those are the
+ *         pressure [and the temperature] and the others the compositions.
+ *         updatePhase() throws std::logic_error where the pressure or the
+ *         temperature has a nonzero derivative PureScalar cannot carry. Bi()
+ *         and aCache() give the parameters in Scalar's variables.
  */
 template <class Scalar, class FluidSystem, class PureScalar = Scalar>
 class PTFlashParameterCache
@@ -197,12 +200,16 @@ public:
         };
     }
 
-    PureScalar Bi(unsigned phaseIdx, unsigned compIdx) const
+    //! A pure-component parameter in the variables of Scalar; a plain number
+    //! where PureScalar is one.
+    using PureValue = std::conditional_t<std::is_floating_point_v<PureScalar>, PureScalar, Scalar>;
+
+    PureValue Bi(unsigned phaseIdx, unsigned compIdx) const
     {
         switch (phaseIdx)
         {
-        case oilPhaseIdx: return oilPhaseParams_.Bi(compIdx);
-        case gasPhaseIdx: return gasPhaseParams_.Bi(compIdx);
+        case oilPhaseIdx: return CubicEOSDetail::lift<Scalar>(oilPhaseParams_.Bi(compIdx));
+        case gasPhaseIdx: return CubicEOSDetail::lift<Scalar>(gasPhaseParams_.Bi(compIdx));
         default:
             throw std::logic_error("The Bi parameter is only defined for "
                                    "oil and gas phases");
@@ -240,12 +247,12 @@ public:
      * \param compIdx The component phase of interest
      * \param compJIdx Additional component index
      */
-    PureScalar aCache(unsigned phaseIdx, unsigned compIdx, unsigned compJIdx) const
+    PureValue aCache(unsigned phaseIdx, unsigned compIdx, unsigned compJIdx) const
     {
         switch (phaseIdx)
         {
-        case oilPhaseIdx: return oilPhaseParams_.aCache(compIdx, compJIdx);
-        case gasPhaseIdx: return gasPhaseParams_.aCache(compIdx, compJIdx);
+        case oilPhaseIdx: return CubicEOSDetail::lift<Scalar>(oilPhaseParams_.aCache(compIdx, compJIdx));
+        case gasPhaseIdx: return CubicEOSDetail::lift<Scalar>(gasPhaseParams_.aCache(compIdx, compJIdx));
         default:
             throw std::logic_error("The aCache parameter is only defined for "
                                    "oil and gas phase");
@@ -359,19 +366,10 @@ protected:
     template <class FluidState>
     void updatePure_(const FluidState& fluidState, unsigned phaseIdx)
     {
-        if constexpr (!std::is_same_v<PureScalar, Scalar>) {
-            // The derivatives of the pure-component parameters are dropped.
-            const auto& temperature = fluidState.temperature(phaseIdx);
-            const auto& pressure = fluidState.pressure(phaseIdx);
-            for (int idx = 0; idx < pressure.size(); ++idx) {
-                if (temperature.derivative(idx) != 0.0 || pressure.derivative(idx) != 0.0) {
-                    throw std::logic_error("The pure-component parameters are values, but the "
-                                           "pressure or the temperature has a derivative");
-                }
-            }
-        }
-        PureScalar T = decay<PureScalar>(fluidState.temperature(phaseIdx));
-        PureScalar p = decay<PureScalar>(fluidState.pressure(phaseIdx));
+        PureScalar T = CubicEOSDetail::narrow<PureScalar>(
+            decay<Scalar>(fluidState.temperature(phaseIdx)));
+        PureScalar p = CubicEOSDetail::narrow<PureScalar>(
+            decay<Scalar>(fluidState.pressure(phaseIdx)));
 
         switch (phaseIdx)
         {

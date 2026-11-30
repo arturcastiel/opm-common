@@ -1451,21 +1451,25 @@ protected:
 
     /*!
      * \brief The parameter cache of an evaluation with automatic derivatives
-     *        of type \p Eval: with \p constantState (pressure and temperature
-     *        without derivatives) one that keeps the pure-component
-     *        parameters on values, where the fluid system offers it, since
-     *        they depend on pressure and temperature only.
+     *        of type \p Eval, whose pressure [and temperature] are its first
+     *        \p numStateVariables variables and which may have derivatives
+     *        in those only: where the fluid system offers it, one that keeps
+     *        the pure-component parameters, which depend on pressure and
+     *        temperature only, in those variables (on values without any).
      */
-    template <class Eval, bool constantState>
+    template <class Eval, int numStateVariables>
     static auto parameterCacheType_()
     {
-        if constexpr (constantState
+        using PureEval = std::conditional_t<numStateVariables == 0,
+                                            Scalar,
+                                            DenseAd::Evaluation<Scalar, numStateVariables>>;
+        if constexpr (!std::is_same_v<PureEval, Eval>
                       && requires(const CompositionalFluidState<Eval, FluidSystem>& state,
-                                  const typename FluidSystem::template ParameterCache<Eval, Scalar>&
+                                  const typename FluidSystem::template ParameterCache<Eval, PureEval>&
                                       cache) {
                              FluidSystem::fugacityCoefficient(state, cache, 0u, 0u);
                          }) {
-            return std::type_identity<typename FluidSystem::template ParameterCache<Eval, Scalar>>{};
+            return std::type_identity<typename FluidSystem::template ParameterCache<Eval, PureEval>>{};
         }
         else {
             return std::type_identity<typename FluidSystem::template ParameterCache<Eval>>{};
@@ -1489,10 +1493,12 @@ protected:
      * withTemperature the temperature column of a thermal flash is zero;
      * without \p withPressure \p fugacity_state is not computed, as in
      * Newton, which evaluates each phase with the N derivatives of its own
-     * mole fractions only: then the pure-component parameters, which depend
-     * on pressure and temperature only, stay on values where the fluid
-     * system allows it (parameterCacheType_()). \p fugacity_coefficients,
-     * unless null, receives the fugacity coefficients of both phases.
+     * mole fractions only. The pressure [and the temperature] are the first
+     * variables, so that the pure-component parameters, which depend on them
+     * only, carry those derivatives only (on values in Newton) where the
+     * fluid system allows it, see parameterCacheType_().
+     * \p fugacity_coefficients, unless null, receives the fugacity
+     * coefficients of both phases.
      */
     template <bool withComposition, bool withPressure, bool withTemperature,
               typename FlashFluidStateScalar>
@@ -1505,9 +1511,11 @@ protected:
     {
         static_assert(isThermal || !withTemperature);
         constexpr int num_composition_vars = withComposition ? numComponents : 0;
-        constexpr int pressure_var = num_composition_vars;
-        constexpr int temperature_var = pressure_var + (withPressure ? 1 : 0);
-        using Eval = DenseAd::Evaluation<Scalar, temperature_var + (withTemperature ? 1 : 0)>;
+        constexpr int pressure_var = 0;
+        constexpr int temperature_var = withPressure ? 1 : 0;
+        constexpr int num_state_vars = temperature_var + (withTemperature ? 1 : 0);
+        constexpr int composition_var = num_state_vars;
+        using Eval = DenseAd::Evaluation<Scalar, num_state_vars + num_composition_vars>;
         CompositionalFluidState<Eval, FluidSystem> state;
         for (const int phaseIdx : {static_cast<int>(oilPhaseIdx), static_cast<int>(gasPhaseIdx)}) {
             const Scalar pressure = Opm::getValue(fluid_state_scalar.pressure(phaseIdx));
@@ -1529,14 +1537,13 @@ protected:
             Eval liquid_mole_fraction = fluid_state_scalar.moleFraction(oilPhaseIdx, compIdx);
             Eval vapour_mole_fraction = fluid_state_scalar.moleFraction(gasPhaseIdx, compIdx);
             if constexpr (withComposition) {
-                liquid_mole_fraction.setDerivative(compIdx, 1.0);
-                vapour_mole_fraction.setDerivative(compIdx, 1.0);
+                liquid_mole_fraction.setDerivative(composition_var + compIdx, 1.0);
+                vapour_mole_fraction.setDerivative(composition_var + compIdx, 1.0);
             }
             state.setMoleFraction(oilPhaseIdx, compIdx, liquid_mole_fraction);
             state.setMoleFraction(gasPhaseIdx, compIdx, vapour_mole_fraction);
         }
-        using ParamCache =
-            typename decltype(parameterCacheType_<Eval, !withPressure && !withTemperature>())::type;
+        using ParamCache = typename decltype(parameterCacheType_<Eval, num_state_vars>())::type;
         ParamCache param_cache(eosRegionIdx);
         for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
             param_cache.updatePhase(state, phaseIdx);
@@ -1571,8 +1578,8 @@ protected:
             }
             if constexpr (withComposition) {
                 for (unsigned col = 0; col < numComponents; ++col) {
-                    liquid_jacobian[row][col] = scaled_liquid.derivative(col);
-                    vapour_jacobian[row][col] = scaled_vapour.derivative(col);
+                    liquid_jacobian[row][col] = scaled_liquid.derivative(composition_var + col);
+                    vapour_jacobian[row][col] = scaled_vapour.derivative(composition_var + col);
                 }
             }
         }

@@ -37,11 +37,84 @@
 #include <opm/material/eos/SRKParams.hpp>
 
 #include <cmath>
+#include <stdexcept>
+#include <string>
+#include <type_traits>
 
 #include <fmt/format.h>
 
 namespace Opm
 {
+
+namespace CubicEOSDetail {
+
+//! The number of derivatives of a value type: none for a plain number.
+template <class Value>
+constexpr int numDerivatives()
+{
+    if constexpr (std::is_floating_point_v<Value>) {
+        return 0;
+    }
+    else {
+        return Value::numVars;
+    }
+}
+
+/*!
+ * \brief A pure-component parameter where it meets the mixture type
+ *        \p Scalar: a plain number stays plain, and an evaluation in the
+ *        first variables of \p Scalar takes zero derivatives in the others.
+ */
+template <class Scalar, class PureScalar>
+auto lift(const PureScalar& value)
+{
+    if constexpr (std::is_same_v<Scalar, PureScalar> || std::is_floating_point_v<PureScalar>) {
+        return value;
+    }
+    else {
+        static_assert(numDerivatives<PureScalar>() < numDerivatives<Scalar>());
+        Scalar result(value.value());
+        for (int idx = 0; idx < numDerivatives<PureScalar>(); ++idx) {
+            result.setDerivative(idx, value.derivative(idx));
+        }
+        return result;
+    }
+}
+
+/*!
+ * \brief The pressure or the temperature in the type of the pure-component
+ *        parameters, which keeps the first derivatives of \p value only.
+ *
+ * \throws std::logic_error where a derivative it drops is not zero.
+ */
+template <class PureScalar, class Scalar>
+PureScalar narrow(const Scalar& value)
+{
+    if constexpr (std::is_same_v<Scalar, PureScalar>) {
+        return value;
+    }
+    else {
+        constexpr int kept = numDerivatives<PureScalar>();
+        static_assert(kept < numDerivatives<Scalar>());
+        for (int idx = kept; idx < numDerivatives<Scalar>(); ++idx) {
+            if (value.derivative(idx) != 0.0) {
+                throw std::logic_error("The pure-component parameters of the equation of state "
+                                       "cannot carry a derivative of the pressure or the "
+                                       "temperature in variable "
+                                       + std::to_string(idx));
+            }
+        }
+        PureScalar result(value.value());
+        if constexpr (kept > 0) {
+            for (int idx = 0; idx < kept; ++idx) {
+                result.setDerivative(idx, value.derivative(idx));
+            }
+        }
+        return result;
+    }
+}
+
+} // namespace CubicEOSDetail
 
 /*!
  * \brief The parameters of a two-parameter cubic equation of state for one
@@ -51,11 +124,12 @@ namespace Opm
  *        phase composition.
  *
  * \tparam Scalar The type of the mixture parameters.
- * \tparam PureScalar The type of the pure-component parameters. A plain
+ * \tparam PureScalar The type of the pure-component parameters, so that
+ *         they do not carry the derivatives they cannot have: a plain
  *         floating-point type where Scalar carries automatic derivatives in
- *         the composition only, at a constant pressure and temperature, so
- *         that the derivatives of the pure-component parameters, all zero,
- *         are not computed.
+ *         the composition only, at a constant pressure and temperature; an
+ *         evaluation in the first variables of Scalar where those are the
+ *         pressure [and the temperature], see CubicEOSDetail::lift().
  */
 template <class Scalar, class FluidSystem, unsigned phaseIdx, class PureScalar = Scalar>
 class CubicEOSParams
@@ -139,11 +213,11 @@ public:
                 Valgrind::CheckDefined(xj);
 
                 // Calculate A
-                newA +=  xi * xj * aCache_[compIIdx][compJIdx];
+                newA +=  xi * xj * CubicEOSDetail::lift<Scalar>(aCache_[compIIdx][compJIdx]);
             }
 
             // Calculate B
-            newB += max(0.0, xi) * Bi(compIIdx);
+            newB += max(0.0, xi) * CubicEOSDetail::lift<Scalar>(Bi(compIIdx));
         }
 
         // check once after the double loop rather than on every accumulation step
@@ -219,11 +293,11 @@ public:
         switch (EosType_) {
             case EOSType::PRCORR:
             case EOSType::PR:
-                return PR::calcm1();
+                return CubicEOSDetail::lift<Scalar>(PR::calcm1());
             case EOSType::RK:
-                return RK::calcm1();
+                return CubicEOSDetail::lift<Scalar>(RK::calcm1());
             case EOSType::SRK:
-                return SRK::calcm1();
+                return CubicEOSDetail::lift<Scalar>(SRK::calcm1());
             default:
                 throw std::runtime_error("EOS type not implemented!");
         }
@@ -234,11 +308,11 @@ public:
         switch (EosType_) {
             case EOSType::PRCORR:
             case EOSType::PR:
-                return PR::calcm2();
+                return CubicEOSDetail::lift<Scalar>(PR::calcm2());
             case EOSType::RK:
-                return RK::calcm2();
+                return CubicEOSDetail::lift<Scalar>(RK::calcm2());
             case EOSType::SRK:
-                return SRK::calcm2();
+                return CubicEOSDetail::lift<Scalar>(SRK::calcm2());
             default:
                 throw std::runtime_error("EOS type not implemented!");
         }

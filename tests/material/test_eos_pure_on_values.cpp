@@ -25,18 +25,25 @@
 /*!
  * \file
  *
- * \brief The parameter cache with the pure-component parameters on values,
- *        for automatic derivatives in the phase compositions at a constant
- *        pressure and temperature:
+ * \brief The parameter cache whose pure-component parameters carry only the
+ *        derivatives they can have.
+ *
+ *        On values, for automatic derivatives in the phase compositions at a
+ *        constant pressure and temperature:
  *        - its pure-component parameters are those of the cache on values,
  *          bit for bit;
  *        - the fugacity coefficients and their composition derivatives are
  *          those of the cache with automatic derivatives everywhere, to
  *          round-off, for every equation of state, on liquid and vapour
  *          roots, with volume shifts and interaction coefficients;
- *        - it refuses a pressure or a temperature with derivatives;
- *        - the flash's Newton takes it where the fluid system offers it, and
- *          the cache with automatic derivatives everywhere elsewhere.
+ *        - it refuses a pressure or a temperature with derivatives.
+ *        In the pressure [and temperature] only, as the first variables of
+ *        an evaluation in them and the compositions:
+ *        - the coefficients and all their derivatives are those of the cache
+ *          with automatic derivatives everywhere, bit for bit;
+ *        - it refuses a pressure with a derivative in a composition variable.
+ *        The flash takes these caches where the fluid system offers them, and
+ *        the cache with automatic derivatives everywhere elsewhere.
  */
 #include "config.h"
 
@@ -81,16 +88,26 @@ template <class System>
 class ExposedPtFlash : public Opm::PTFlash<Scalar, System>
 {
 public:
-    template <class Value, bool constantState>
+    template <class Value, int numStateVariables>
     using Cache = typename decltype(Opm::PTFlash<Scalar, System>::template
-                                        parameterCacheType_<Value, constantState>())::type;
+                                        parameterCacheType_<Value, numStateVariables>())::type;
 };
-static_assert(std::is_same_v<ExposedPtFlash<FluidSystem>::Cache<Eval, true>, PureOnValuesCache>);
-static_assert(std::is_same_v<ExposedPtFlash<FluidSystem>::Cache<Eval, false>, AutomaticCache>);
+// Pressure [and temperature] first, then the compositions.
+using StateEval = Opm::DenseAd::Evaluation<Scalar, numComponents + 2>;
+using PressureEval = Opm::DenseAd::Evaluation<Scalar, 1>;
+using PressureTemperatureEval = Opm::DenseAd::Evaluation<Scalar, 2>;
+static_assert(std::is_same_v<ExposedPtFlash<FluidSystem>::Cache<Eval, 0>, PureOnValuesCache>);
+static_assert(std::is_same_v<ExposedPtFlash<FluidSystem>::Cache<StateEval, 1>,
+                             FluidSystem::ParameterCache<StateEval, PressureEval>>);
+static_assert(std::is_same_v<ExposedPtFlash<FluidSystem>::Cache<StateEval, 2>,
+                             FluidSystem::ParameterCache<StateEval, PressureTemperatureEval>>);
+// Nothing to save where the evaluation has the state variables only.
+static_assert(std::is_same_v<ExposedPtFlash<FluidSystem>::Cache<PressureEval, 1>,
+                             FluidSystem::ParameterCache<PressureEval>>);
 // A fluid system whose cache takes no type for the pure-component parameters.
 using FixtureSystem = Opm::FlashTest::TwoComponentFluidSystem<Scalar>;
 using FixtureEval = Opm::DenseAd::Evaluation<Scalar, 2>;
-static_assert(std::is_same_v<ExposedPtFlash<FixtureSystem>::Cache<FixtureEval, true>,
+static_assert(std::is_same_v<ExposedPtFlash<FixtureSystem>::Cache<FixtureEval, 0>,
                              FixtureSystem::ParameterCache<FixtureEval>>);
 
 template <class Component>
@@ -257,4 +274,76 @@ BOOST_AUTO_TEST_CASE(RefusesPressureWithDerivatives)
     BOOST_CHECK_THROW(cache.updatePhase(fs, FluidSystem::oilPhaseIdx), std::logic_error);
     AutomaticCache automaticCache(eosRegionIdx);
     BOOST_CHECK_NO_THROW(automaticCache.updatePhase(fs, FluidSystem::oilPhaseIdx));
+}
+
+// A state whose pressure is the first variable, [the temperature the second,]
+// and each phase's mole fractions the next ones.
+template <int numStateVariables>
+Opm::CompositionalFluidState<StateEval, FluidSystem> stateFirstFluidState(const State& state)
+{
+    Opm::CompositionalFluidState<StateEval, FluidSystem> fs;
+    for (const auto phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+        fs.setPressure(phaseIdx, StateEval::createVariable(state.pressure, 0));
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            fs.setMoleFraction(phaseIdx, compIdx,
+                               StateEval::createVariable(state.composition[compIdx],
+                                                         numStateVariables + compIdx));
+        }
+    }
+    StateEval temperature = state.temperature;
+    if (numStateVariables == 2) {
+        temperature.setDerivative(1, 1.0);
+    }
+    fs.setTemperature(temperature);
+    return fs;
+}
+
+template <int numStateVariables>
+void checkStateFirst()
+{
+    using PureEval = Opm::DenseAd::Evaluation<Scalar, numStateVariables>;
+    int compared = 0;
+    for (const auto eos : eosTypes) {
+        FluidSystem::setEosType(eos);
+        for (const auto& state : states) {
+            auto fs = stateFirstFluidState<numStateVariables>(state);
+            FluidSystem::ParameterCache<StateEval, PureEval> cache(eosRegionIdx);
+            FluidSystem::ParameterCache<StateEval> automaticCache(eosRegionIdx);
+            for (const auto phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                cache.updatePhase(fs, phaseIdx);
+                automaticCache.updatePhase(fs, phaseIdx);
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    const StateEval coefficient
+                        = FluidSystem::fugacityCoefficient(fs, cache, phaseIdx, compIdx);
+                    const StateEval automatic
+                        = FluidSystem::fugacityCoefficient(fs, automaticCache, phaseIdx, compIdx);
+                    BOOST_CHECK_EQUAL(coefficient.value(), automatic.value());
+                    for (int idx = 0; idx < StateEval::numVars; ++idx) {
+                        BOOST_CHECK_EQUAL(coefficient.derivative(idx), automatic.derivative(idx));
+                    }
+                    ++compared;
+                }
+            }
+        }
+    }
+    FluidSystem::setEosType(EOSType::PR);
+    BOOST_TEST_MESSAGE(compared << " coefficients with " << numStateVariables
+                       << " state variables, identical to the bit");
+}
+
+BOOST_AUTO_TEST_CASE(StateFirstCoefficientsAsWithAutomaticPureParameters)
+{
+    checkStateFirst<1>();
+    checkStateFirst<2>();
+}
+
+BOOST_AUTO_TEST_CASE(RefusesPressureWithCompositionDerivatives)
+{
+    auto fs = stateFirstFluidState<1>(states.front());
+    FluidSystem::ParameterCache<StateEval, PressureEval> cache(eosRegionIdx);
+    BOOST_CHECK_NO_THROW(cache.updatePhase(fs, FluidSystem::oilPhaseIdx));
+    auto pressure = fs.pressure(FluidSystem::oilPhaseIdx);
+    pressure.setDerivative(2, 1.0);
+    fs.setPressure(FluidSystem::oilPhaseIdx, pressure);
+    BOOST_CHECK_THROW(cache.updatePhase(fs, FluidSystem::oilPhaseIdx), std::logic_error);
 }
