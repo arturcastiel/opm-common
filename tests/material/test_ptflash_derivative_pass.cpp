@@ -134,7 +134,7 @@ class ExposedPtFlash : public Opm::PTFlash<Scalar, FluidSystem, isThermal>
     using Base = Opm::PTFlash<Scalar, FluidSystem, isThermal>;
 
 public:
-    using Base::NewtonJacobian;
+    using typename Base::NewtonJacobian;
     using Base::assembleNewton_;
     using Base::compositionJacobian_;
     using Base::flashScalar_;
