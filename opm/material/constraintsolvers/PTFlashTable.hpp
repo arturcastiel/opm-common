@@ -60,6 +60,10 @@
  * interpolates over the whole cell, and Rachford-Rice at the state's own
  * composition places the boundary inside it.
  *
+ * A box none of whose first PTFlashApproximations::giveUpQueries queries the
+ * table answered (all went on to the flash) is not asked again: its later
+ * queries go to the flash after one hash lookup.
+ *
  * The table is thread-local and is cleared when the fluid system parameters
  * or the equation of state change.
  */
@@ -147,6 +151,14 @@ public:
         std::array<Scalar, numAxes> fraction{};
     };
 
+    //! What the queries of a box led to, see note().
+    struct Usage
+    {
+        std::uint32_t queries = 0;
+        std::uint32_t answered = 0;
+        bool givenUp = false;
+    };
+
     static PTFlashTable& get()
     {
         static thread_local PTFlashTable table;
@@ -219,13 +231,16 @@ public:
         report();
         vertices_.clear();
         cells_.clear();
-        queries_ = hits_ = vertexFlashes_ = negativeFlashes_ = 0;
+        usage_.clear();
+        current_ = nullptr;
+        queries_ = hits_ = vertexFlashes_ = negativeFlashes_ = givenUpQueries_ = 0;
         outcomes_.fill(0);
         fingerprint_ = fingerprint;
         initialized_ = true;
         const auto& s = PTFlashApproximations::get();
         intervals_ = s.intervals;
         negative_ = s.negativeFlash;
+        giveUp_ = static_cast<std::uint32_t>(std::max(0, s.giveUpQueries));
         using Interpolation = PTFlashApproximations::Interpolation;
         simplex_ = s.interpolation == Interpolation::Simplex
             || (s.interpolation == Interpolation::Automatic && numAxes >= 5);
@@ -288,6 +303,15 @@ public:
                    const NegativeFlash& negativeFlash, const Useful& useful,
                    std::array<Scalar, numComponents>& lnK)
     {
+        current_ = nullptr;
+        if (giveUp_ > 0) {
+            Usage& usage = usage_[pack(location.index)];
+            if (usage.givenUp) {
+                ++givenUpQueries_;
+                return Phase::Unused;
+            }
+            current_ = &usage;
+        }
         if (!simplex_) {
             const Cell& c = cell(location, flash, negativeFlash, useful);
             if (c.phase == Phase::TwoPhase || c.phase == Phase::Boundary) {
@@ -506,10 +530,22 @@ public:
         return phase;
     }
 
-    //! Counts what a query led to.
+    /*!
+     * \brief Counts what a query led to; the first outcome of a query also
+     *        counts for its box, which is given up when none of its first
+     *        giveUpQueries queries was answered without the flash.
+     */
     void note(Outcome outcome)
     {
         ++outcomes_[static_cast<int>(outcome)];
+        if (!current_) {
+            return;
+        }
+        ++current_->queries;
+        current_->answered += outcome == Outcome::TwoPhaseStart || outcome == Outcome::SinglePhase
+            || outcome == Outcome::BoundarySplit || outcome == Outcome::BoundarySingle;
+        current_->givenUp = current_->answered == 0 && current_->queries >= giveUp_;
+        current_ = nullptr;
     }
 
     //! How many queries led to an outcome since the table was last emptied.
@@ -556,6 +592,15 @@ public:
                   << ", failed " << phases[0] << ", boundary " << phases[6]
                   << ") negative-flashes " << negativeFlashes_
                   << " bytes " << vertexBytes + cellBytes << std::endl;
+        if (giveUp_ > 0) {
+            std::size_t givenUp = 0;
+            for (const auto& [key, u] : usage_) {
+                givenUp += u.givenUp;
+            }
+            std::cerr << "OBL-GIVEUP after " << giveUp_ << " boxes " << usage_.size()
+                      << " given-up " << givenUp << " queries-not-asked " << givenUpQueries_
+                      << std::endl;
+        }
         if (std::accumulate(outcomes_.begin(), outcomes_.end(), 0L) > 0) {
             static constexpr const char* names[] = {"two-phase-start", "two-phase-retry",
                 "single-phase", "boundary-split", "boundary-retry", "boundary-single",
@@ -724,9 +769,14 @@ private:
     long hits_ = 0;
     long vertexFlashes_ = 0;
     long negativeFlashes_ = 0;
+    long givenUpQueries_ = 0;
+    std::uint32_t giveUp_ = 0;
+    //! The box of the query being answered, until note() counts it.
+    Usage* current_ = nullptr;
     std::array<long, static_cast<int>(Outcome::Count)> outcomes_{};
     std::unordered_map<std::uint64_t, Vertex, KeyHash> vertices_;
     std::unordered_map<std::uint64_t, Cell, KeyHash> cells_;
+    std::unordered_map<std::uint64_t, Usage, KeyHash> usage_;
 };
 
 } // namespace Opm

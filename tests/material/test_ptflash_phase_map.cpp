@@ -226,6 +226,68 @@ BOOST_AUTO_TEST_CASE(SinglePhaseLabelIsAnsweredFromTheMap)
     BOOST_CHECK_EQUAL(statistics.cacheHits, 1);
 }
 
+// A box none of whose first queries the map answered is not asked again;
+// a box that answered once is kept.
+BOOST_AUTO_TEST_CASE(ABoxThatNeverAnswersIsGivenUp)
+{
+    Settings::get().table = Opm::PTFlashTableMode::Skip;
+    Settings::get().negativeFlash = false;
+    Settings::get().giveUpQueries = 4;
+    auto& table = Table::get();
+    table.prepare(Table::fingerprint(/*eosRegionIdx=*/0), feed);
+    const auto negativeFlash = [](Scalar, Scalar, const auto&, const auto&, Scalar&, auto&) {
+        return false;
+    };
+    const auto useful = [](Table::Phase) { return true; };
+    std::array<Scalar, numComponents> lnK{};
+
+    // Vertices of alternating labels: a mixed box, which the map cannot answer.
+    int flashes = 0;
+    const auto alternating = [&flashes](Scalar, Scalar, const auto&) {
+        Table::Vertex vertex;
+        vertex.phase = flashes++ % 2 == 0 ? Table::Phase::Vapour : Table::Phase::Liquid;
+        return vertex;
+    };
+    Table::Location mixed;
+    BOOST_REQUIRE(table.locate(100e5, 400.0, feed, mixed));
+    for (int query = 0; query < 4; ++query) {
+        BOOST_CHECK(table.evaluate(mixed, alternating, negativeFlash, useful, lnK)
+                    == Table::Phase::Mixed);
+        table.note(Table::Outcome::Flash);
+    }
+    BOOST_CHECK(table.evaluate(mixed, alternating, negativeFlash, useful, lnK)
+                == Table::Phase::Unused);
+    table.note(Table::Outcome::Flash);
+
+    // Liquid vertices: answered once, then never given up.
+    const auto liquid = [](Scalar, Scalar, const auto&) {
+        Table::Vertex vertex;
+        vertex.phase = Table::Phase::Liquid;
+        return vertex;
+    };
+    Table::Location answering;
+    BOOST_REQUIRE(table.locate(400e5, 400.0, feed, answering));
+    BOOST_CHECK(table.evaluate(answering, liquid, negativeFlash, useful, lnK)
+                == Table::Phase::Liquid);
+    table.note(Table::Outcome::SinglePhase);
+    for (int query = 0; query < 8; ++query) {
+        BOOST_CHECK(table.evaluate(answering, liquid, negativeFlash, useful, lnK)
+                    == Table::Phase::Liquid);
+        table.note(Table::Outcome::Flash);
+    }
+
+    // Zero: every box is asked.
+    Settings::get().giveUpQueries = 0;
+    table.reset();
+    table.prepare(Table::fingerprint(/*eosRegionIdx=*/0), feed);
+    BOOST_REQUIRE(table.locate(100e5, 400.0, feed, mixed));
+    for (int query = 0; query < 8; ++query) {
+        BOOST_CHECK(table.evaluate(mixed, alternating, negativeFlash, useful, lnK)
+                    == Table::Phase::Mixed);
+        table.note(Table::Outcome::Flash);
+    }
+}
+
 #ifdef _OPENMP
 // Each thread fills and uses its own map: the answers of every thread agree
 // with the flash without the map, and the threads' maps are distinct.

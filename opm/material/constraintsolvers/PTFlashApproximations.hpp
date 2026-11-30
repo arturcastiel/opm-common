@@ -54,6 +54,7 @@ enum class PTFlashTableMode {
  * | OPM_FLASH_OBL_WARM | 0, 1 | 0 | a split from an earlier flash also starts from the table |
  * | OPM_FLASH_OBL_ACCEPT | tolerance | 0 | approx: largest |ln(f_L/f_V)| of an interpolated split |
  * | OPM_FLASH_OBL_INTERP | multilinear, simplex | by size | interpolation; simplex from four components |
+ * | OPM_FLASH_OBL_GIVEUP | queries | 64 | a box none of whose first queries the table answered is not asked again; 0: never |
  * | OPM_FLASH_APPROX_STATS | 0, 1 | 0 | what the table did, on stderr at exit |
  *
  * The table is kept per thread for the life of the thread, so a simulator
@@ -86,6 +87,9 @@ struct PTFlashApproximations
     //! A P-T flash with a split from an earlier flash (0 < L < 1) starts
     //! from its own ratios; with this, from the table too.
     bool warmStartFromTable = false;
+    //! A box none of whose first giveUpQueries queries the table answered
+    //! without the flash is not asked again; zero: every box is asked.
+    int giveUpQueries = 64;
     //! Report what the table did on stderr.
     bool printStatistics = false;
 
@@ -132,6 +136,9 @@ struct PTFlashApproximations
             settings.margin = std::atof(margin.c_str());
         }
         settings.warmStartFromTable = read("OPM_FLASH_OBL_WARM") == "1";
+        if (const std::string giveUp = read("OPM_FLASH_OBL_GIVEUP"); !giveUp.empty()) {
+            settings.giveUpQueries = std::max(0, std::atoi(giveUp.c_str()));
+        }
         settings.printStatistics = read("OPM_FLASH_APPROX_STATS") == "1";
         return settings;
     }
