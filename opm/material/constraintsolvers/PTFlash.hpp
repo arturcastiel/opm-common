@@ -573,6 +573,12 @@ protected:
                                   "reassessing phase stability.");
                 }
 
+                // Wilson's ratios: the start of the independent test below,
+                // and the last start of the split.
+                ScalarVector wilson_K;
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    wilson_K[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
+                }
                 // Ratios of distinct phases, from a split that failed, start
                 // the trials at the phases the cell had last. A trial that
                 // grows there proves the instability.
@@ -589,9 +595,7 @@ protected:
                 // independent test, which also decides a stable result of
                 // the warm trials.
                 if (!warm_trials || is_single_phase) {
-                    for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                        K_scalar[compIdx] = fluid_state.wilsonK_(compIdx, eosRegionIdx);
-                    }
+                    K_scalar = wilson_K;
                     phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
                                         eosRegionIdx, verbosity, &stage_cache,
                                         feed_on_roots);
@@ -600,13 +604,21 @@ protected:
                     OPM_FLASH_COUNT(splitRetries);
                     // Stability found a distinct trial phase and returned a
                     // fresh K estimate. Retry the split once from that state.
-                    try_solve_split([](const auto& error) {
-                        OPM_THROW_NOLOG(
-                            NumericalProblem,
-                            fmt::format("Two-phase flash retry failed after stability "
-                                        "analysis: {}",
-                                        error.what()));
-                    });
+                    // Near a critical point a trial can end next to the feed,
+                    // on a stationary point barely below its tangent plane;
+                    // its ratios are then close to one, and Newton can collapse
+                    // the split onto the feed. Wilson's ratios, farther from
+                    // one, are the last start.
+                    if (!try_solve_split([](const auto&) {})) {
+                        K_scalar = wilson_K;
+                        try_solve_split([](const auto& error) {
+                            OPM_THROW_NOLOG(
+                                NumericalProblem,
+                                fmt::format("Two-phase flash retry failed after stability "
+                                            "analysis: {}",
+                                            error.what()));
+                        });
+                    }
                     const bool retry_at_endpoint = L_scalar == 0 || L_scalar == 1;
                     classify_negative_flash();
                     if (!retry_at_endpoint && phasesCoincide_(fluid_state)) {
