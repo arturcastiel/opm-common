@@ -1485,18 +1485,21 @@ BOOST_AUTO_TEST_CASE(StartOutsideIntervalF2)
 
 BOOST_AUTO_TEST_CASE(TightEnthalpyToleranceF2)
 {
-    // At this tolerance the flash at the solution of the combined iteration
-    // does not confirm it: the split it solves differs slightly from that of
-    // the flash. The later stages meet the tolerance.
+    // At this tolerance the solution of the combined iteration is accepted
+    // only where the flash there meets it; otherwise the later stages do.
+    // The isothermal flash has to resolve the enthalpy as finely: at
+    // ptTolerance its split depends on where it starts, by up to 2e-9 in L
+    // and 2e-5 J/mol in H here; at flashTolerance by about 1e-8 J/mol.
     constexpr double pressure = 50e5;
     constexpr double Tstar = 300.;
+    constexpr double flashTolerance = 1e-11;
     auto cfg = departureConfigF2();
     cfg.enthalpyTolerance = 1e-6;
     const double hSpec = enthalpyF2(pressure, Tstar);
     for (const double start : {Tstar - 20., Tstar - 1., Tstar + 1., Tstar + 20.}) {
         BOOST_TEST_CONTEXT("from " << start << " K") {
             auto fs = carriedState<FluidSystemF2, EvaluationF2>(pressure, start, f2Z);
-            BOOST_REQUIRE(PhFlashF2::solve(fs, hSpec, cfg, PTFlashMethod::Ssi, ptTolerance,
+            BOOST_REQUIRE(PhFlashF2::solve(fs, hSpec, cfg, PTFlashMethod::Ssi, flashTolerance,
                                            /*eosRegionIdx=*/0));
             const double residual
                 = EnthalpyF2::mixtureEnthalpy(fs, cfg.cpTable, /*eosRegionIdx=*/0, cfg.model) - hSpec;
