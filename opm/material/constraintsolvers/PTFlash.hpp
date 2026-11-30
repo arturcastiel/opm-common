@@ -1856,12 +1856,13 @@ protected:
                 // Substitution measures each fugacity ratio, Newton the
                 // fugacity differences scaled by the pressure. A component
                 // with a small fugacity can pass the second while it fails
-                // the first, so Newton takes at least one step from the point
-                // substitution did not accept.
+                // the first, so Newton does not stop at the point substitution
+                // did not accept before that point passes the test of
+                // substitution too.
                 try {
                     newton_jacobian = newtonComposition_(K_scalar, L_scalar, fluid_state_scalar,
                                                          z_scalar, flash_tolerance, eosRegionIdx,
-                                                         verbosity, /*takes_a_step=*/true);
+                                                         verbosity, /*after_substitution=*/true);
                     converged = true;
                 }
                 catch (const NumericalProblem& error) {
@@ -1973,8 +1974,9 @@ protected:
      * the unknowns. The convergence test follows its assembly, so the
      * Jacobian returned belongs to the converged state.
      *
-     * \param takes_a_step Whether the start must be refined by at least one
-     *        step even where its residual already passes the test.
+     * \param after_substitution Whether the start is the point substitution
+     *        did not accept; Newton then stops there only if it also passes
+     *        the test of substitution, equal fugacity ratios.
      * \throws NumericalProblem when Newton does not converge.
      */
     template <class FlashFluidState, class ComponentVector>
@@ -1985,7 +1987,7 @@ protected:
                                    const Scalar tolerance,
                                    const unsigned eosRegionIdx,
                                    int verbosity,
-                                   const bool takes_a_step = false) -> NewtonJacobian
+                                   const bool after_substitution = false) -> NewtonJacobian
     {
         constexpr std::size_t num_equations = numMisciblePhases * numMiscibleComponents + 1;
         constexpr std::size_t num_unknowns = numMisciblePhases * numMiscibleComponents + 1;
@@ -2089,7 +2091,21 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug(fmt::format(" newton residual is {}", residual.two_norm()));
             }
-            converged = residual.two_norm() < tolerance && (iteration > 0 || !takes_a_step);
+            converged = residual.two_norm() < tolerance;
+            if (converged && iteration == 0 && after_substitution) {
+                Scalar ratio_residual = 0.0;
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    if (!(Opm::getValue(z[compIdx]) > 0.)) {
+                        continue;
+                    }
+                    const Scalar ratio_error
+                        = Opm::getValue(newton_state.fugacity(oilPhaseIdx, compIdx))
+                            / Opm::getValue(newton_state.fugacity(gasPhaseIdx, compIdx))
+                        - 1.0;
+                    ratio_residual += ratio_error * ratio_error;
+                }
+                converged = std::sqrt(ratio_residual) < tolerance;
+            }
             if (converged) {
                 break;
             }
