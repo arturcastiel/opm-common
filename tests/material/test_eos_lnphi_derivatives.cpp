@@ -25,15 +25,17 @@
 /*!
  * \file
  *
- * \brief The analytic derivatives of the logarithms of the cubic
- *        equation-of-state fugacity coefficients in the phase mole fractions:
+ * \brief The derivatives of the logarithms of the cubic equation-of-state
+ *        fugacity coefficients in the phase mole fractions, as the fluid
+ *        system gives them on values (differentiated by the compiler in a
+ *        build with the Enzyme plugin, by automatic differentiation otherwise):
  *        - the coefficients are those of fugacityCoefficient(), bit for bit;
  *        - the derivatives are those automatic differentiation gives, to
  *          1e-10, for every equation of state, on liquid and vapour roots,
  *          also for a component absent from the phase, where the mixing rule
  *          clamps the mole fraction at 0;
  *        - so are the pressure derivatives, given with the same coefficients
- *          and composition derivatives;
+ *          and the same composition derivatives to round-off, alone or not;
  *        - the mole-number derivatives formed from them are symmetric and
  *          satisfy the Gibbs-Duhem relation.
  */
@@ -147,11 +149,9 @@ void analytic(const State& state,
               std::array<Scalar, numComponents>& coefficients,
               Derivatives& derivatives)
 {
-    auto fs = fluidState<Scalar>(state);
-    FluidSystem::ParameterCache<Scalar> cache(eosRegionIdx);
-    cache.updatePhase(fs, phaseIdx);
+    const auto fs = fluidState<Scalar>(state);
     FluidSystem::fugacityCoefficientsAndDerivatives(
-        fs, cache, phaseIdx, coefficients, &derivatives);
+        fs, eosRegionIdx, phaseIdx, coefficients, &derivatives);
 }
 
 } // anonymous namespace
@@ -217,14 +217,18 @@ BOOST_AUTO_TEST_CASE(PressureDerivativesAreThoseOfAutomaticDifferentiation)
                     Derivatives referenceDerivatives;
                     analytic(state, phaseIdx, reference, referenceDerivatives);
 
-                    auto fs = fluidState<Scalar>(state);
-                    FluidSystem::ParameterCache<Scalar> cache(eosRegionIdx);
-                    cache.updatePhase(fs, phaseIdx);
+                    const auto fs = fluidState<Scalar>(state);
                     std::array<Scalar, numComponents> coefficients;
                     Derivatives derivatives;
                     std::array<Scalar, numComponents> pressureDerivatives;
                     FluidSystem::fugacityCoefficientsAndDerivatives(
-                        fs, cache, phaseIdx, coefficients, &derivatives, &pressureDerivatives);
+                        fs, eosRegionIdx, phaseIdx, coefficients, &derivatives, &pressureDerivatives);
+                    // Asked alone, the pressure derivatives are the same to round-off.
+                    std::array<Scalar, numComponents> pressureOnly;
+                    std::array<Scalar, numComponents> pressureOnlyCoefficients;
+                    FluidSystem::fugacityCoefficientsAndDerivatives(
+                        fs, eosRegionIdx, phaseIdx, pressureOnlyCoefficients,
+                        static_cast<Derivatives*>(nullptr), &pressureOnly);
 
                     Opm::CompositionalFluidState<PressureEval, FluidSystem> adFs;
                     for (const auto phase : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
@@ -239,8 +243,16 @@ BOOST_AUTO_TEST_CASE(PressureDerivativesAreThoseOfAutomaticDifferentiation)
 
                     for (int i = 0; i < numComponents; ++i) {
                         BOOST_CHECK(sameBits(coefficients[i], reference[i]));
+                        // Asked with the pressure derivatives, the composition
+                        // derivatives come from another differentiated
+                        // evaluation: the same to round-off of the row.
+                        Scalar rowScale = 0.0;
                         for (int j = 0; j < numComponents; ++j) {
-                            BOOST_CHECK(sameBits(derivatives[i][j], referenceDerivatives[i][j]));
+                            rowScale = std::max(rowScale, std::abs(referenceDerivatives[i][j]));
+                        }
+                        for (int j = 0; j < numComponents; ++j) {
+                            BOOST_CHECK_SMALL(derivatives[i][j] - referenceDerivatives[i][j],
+                                              1e-12 * rowScale);
                         }
                         const PressureEval lnPhi
                             = log(FluidSystem::fugacityCoefficient(adFs, adCache, phaseIdx, i));
@@ -251,6 +263,9 @@ BOOST_AUTO_TEST_CASE(PressureDerivativesAreThoseOfAutomaticDifferentiation)
                             / std::max(1.0, std::abs(ad));
                         largestDifference = std::max(largestDifference, difference);
                         BOOST_CHECK_SMALL(difference, 1e-10);
+                        BOOST_CHECK(sameBits(pressureOnlyCoefficients[i], reference[i]));
+                        BOOST_CHECK_SMALL(state.pressure * (pressureOnly[i] - pressureDerivatives[i]),
+                                          1e-12 * std::max(1.0, std::abs(ad)));
                     }
                 }
             }

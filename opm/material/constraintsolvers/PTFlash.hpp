@@ -1124,7 +1124,10 @@ protected:
         // Jacobian at the current state.
         const auto update_phases = [&] {
             if constexpr (analytic_jacobian) {
-                PhaseCoefficients coefficients;
+                // Every entry is set by analyticCompositionJacobian_();
+                // initialised all the same, as GCC 13 cannot follow that
+                // through the fluid system's derivatives.
+                PhaseCoefficients coefficients {};
                 jacobian = analyticCompositionJacobian_(newton_state, eosRegionIdx, &coefficients);
                 for (unsigned phaseIdx = 0; phaseIdx < numMisciblePhases; ++phaseIdx) {
                     for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
@@ -1489,11 +1492,11 @@ protected:
     //! with the composition derivatives of their logarithms on values.
     static constexpr bool hasAnalyticFugacityDerivatives_
         = requires(const CompositionalFluidState<Scalar, FluidSystem>& fluid_state,
-                   const typename FluidSystem::template ParameterCache<Scalar>& param_cache,
+                   const unsigned eos_region_idx,
                    std::array<Scalar, numComponents>& coefficients,
                    std::array<std::array<Scalar, numComponents>, numComponents>* derivatives) {
               FluidSystem::fugacityCoefficientsAndDerivatives(
-                  fluid_state, param_cache, 0u, coefficients, derivatives);
+                  fluid_state, eos_region_idx, 0u, coefficients, derivatives);
           };
 
     /*!
@@ -1521,19 +1524,16 @@ protected:
                                            FugacityStateColumns* fugacity_state,
                                            PhaseCoefficients* fugacity_coefficients = nullptr)
     {
-        using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
-        ParamCache param_cache(eosRegionIdx);
         const Scalar pref = Opm::getValue(fluid_state_scalar.pressure(oilPhaseIdx));
         for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
                                         static_cast<unsigned>(gasPhaseIdx)}) {
             const bool liquid = phaseIdx == static_cast<unsigned>(oilPhaseIdx);
             ComponentMatrix* jacobian = liquid ? liquid_jacobian : vapour_jacobian;
-            param_cache.updatePhase(fluid_state_scalar, phaseIdx);
             std::array<Scalar, numComponents> coefficients;
             std::array<std::array<Scalar, numComponents>, numComponents> derivatives;
             std::array<Scalar, numComponents> pressure_derivatives;
             FluidSystem::fugacityCoefficientsAndDerivatives(
-                fluid_state_scalar, param_cache, phaseIdx, coefficients,
+                fluid_state_scalar, eosRegionIdx, phaseIdx, coefficients,
                 jacobian ? &derivatives : nullptr, fugacity_state ? &pressure_derivatives : nullptr);
             if (fugacity_coefficients) {
                 (*fugacity_coefficients)[phaseIdx] = coefficients;

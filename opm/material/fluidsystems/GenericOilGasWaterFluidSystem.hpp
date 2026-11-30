@@ -34,6 +34,7 @@
 
 #include <opm/material/Constants.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
+#include <opm/material/eos/FugacityDerivatives.hpp>
 #include <opm/material/fluidsystems/blackoilpvt/WaterPvtMultiplexer.hpp>
 #include <opm/material/fluidsystems/BaseFluidSystem.hpp>
 #include <opm/material/fluidsystems/PTFlashParameterCache.hpp> // TODO: this is something else need to check
@@ -645,22 +646,22 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          * \brief The fugacity coefficients of all components of an oil or gas
          *        phase on values, as fugacityCoefficient() gives them, and the
          *        derivatives of their logarithms in the mole fractions of the
-         *        phase [and in its pressure], see
-         *        CubicEOS::computeFugacityCoefficientsAndDerivatives().
+         *        phase [and in its pressure].
          *
-         * The translation factor \f$\exp(-s_i B_i)\f$ does not depend on the
-         * composition; it adds \f$-s_i B_i / p\f$ to the pressure derivative,
-         * as \f$B_i\f$ is proportional to the pressure, also for a
-         * coefficient at its limits.
+         * The derivatives are those of fugacityCoefficient() itself, after the
+         * parameter cache update of the phase, see FugacityDerivatives: taken
+         * by the compiler where the build loads the Enzyme plugin, by
+         * automatic differentiation otherwise. Nothing here depends on the
+         * equation of state.
          *
          * \param lnPhiDerivatives Receives \f$\partial \ln\phi_i / \partial x_j\f$
          *                         at [i][j], unless it is null.
          * \param lnPhiPressureDerivatives Receives \f$\partial \ln\phi_i / \partial p\f$
          *                                 at i, unless it is null.
          */
-        template <class FluidState, class Coefficients, class Derivatives, class ParamCacheEval>
+        template <class FluidState, class Coefficients, class Derivatives>
         static void fugacityCoefficientsAndDerivatives(const FluidState& fluidState,
-                                                       const ParameterCache<ParamCacheEval>& paramCache,
+                                                       const unsigned eosRegionIdx,
                                                        unsigned phaseIdx,
                                                        Coefficients& fugCoeffs,
                                                        Derivatives* lnPhiDerivatives,
@@ -670,22 +671,9 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
                    || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
 
-            CubicEOS::computeFugacityCoefficientsAndDerivatives(
-                fluidState, paramCache, phaseIdx, fugCoeffs, lnPhiDerivatives,
+            FugacityDerivatives<Scalar, GenericOilGasWaterFluidSystem>::compute(
+                fluidState, eosRegionIdx, phaseIdx, fugCoeffs, lnPhiDerivatives,
                 lnPhiPressureDerivatives);
-            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                // Without a shift the factor is exp(-0) = 1.
-                const Scalar shift = volumeShift(compIdx, paramCache.eosRegionIndex());
-                if (shift == 0.0) {
-                    continue;
-                }
-                const auto translation = exp(-shift * paramCache.Bi(phaseIdx, compIdx));
-                fugCoeffs[compIdx] = fugCoeffs[compIdx] * translation;
-                if (lnPhiPressureDerivatives != nullptr) {
-                    (*lnPhiPressureDerivatives)[compIdx]
-                        -= shift * paramCache.Bi(phaseIdx, compIdx) / fluidState.pressure(phaseIdx);
-                }
-            }
         }
 
         // TODO: the following interfaces are needed by function checkFluidSystem()
