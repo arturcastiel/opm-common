@@ -114,6 +114,9 @@ class PTFlash
     // see stabilityNewtonStep_().
     static constexpr int stabilityNewtonStart = 3;
     static constexpr Scalar maxStabilityNewtonStep = 1.0;
+    // A trial started at the stationary point it reached in the cell's last
+    // test starts next to it, where second-order steps converge at once.
+    static constexpr int warmStabilityNewtonStart = 1;
     // Substitution steps a cold start takes on the split before the
     // stability test, see flashFirst_(): without a phase below the tangent
     // plane of the feed, and in all.
@@ -140,6 +143,44 @@ class PTFlash
     static constexpr int substitutionAccelerationInterval = 5;
 
 public:
+    //! How the two trial phases of a stability test ended, the vapour-like
+    //! one first: whether each reached a stationary point away from the
+    //! feed, and its equilibrium ratios and mole-number sum there.
+    struct StabilityTrials
+    {
+        std::array<bool, 2> stationary{};
+        std::array<std::array<Scalar, numComponents>, 2> K{};
+        std::array<Scalar, 2> sum{};
+    };
+
+    /*!
+     * \brief What the next flash of a cell may use of this one, see solve()
+     *        with a memory.
+     *
+     * A flash that finds the cell single-phase by a stability test keeps how
+     * the trials of that test ended.
+     */
+    struct Memory
+    {
+        //! The flash found the cell single-phase by a stability test.
+        bool stable = false;
+        StabilityTrials trials{};
+    };
+
+    //! What solve() with a memory uses of it; all off by default.
+    struct MemoryOptions
+    {
+        //! Not taken from the memory: a two-phase start is predicted by
+        //! solve() with the previous fluid state.
+        bool predict = false;
+        bool reuse = false;
+        bool phase_memory = false;
+        //! A cell that comes in single-phase starts each stability trial at
+        //! the stationary point the trial reached in the cell's last test,
+        //! where it reached one away from the feed.
+        bool warm_trials = false;
+    };
+
     /*!
      * \brief Calculates the fluid state from the global mole fractions of the components and the phase pressures
      *
@@ -150,6 +191,54 @@ public:
                       Scalar flash_tolerance,
                       const unsigned eosRegionIdx,
                       int verbosity = 0)
+    {
+        return solveWithMemory_(fluid_state, nullptr, nullptr, nullptr, twoPhaseMethod,
+                                flash_tolerance, eosRegionIdx, verbosity);
+    }
+
+    /*!
+     * \brief solve(), with the memory of the cell's last flash.
+     *
+     * With MemoryOptions::warm_trials, a cell that comes in single-phase
+     * (\f$L\f$ = 0 or 1) and whose last flash found it single-phase by a
+     * stability test starts each trial of its stability test where that
+     * trial ended last time, if it ended at a stationary point away from the
+     * feed; a trial that collapsed onto the feed starts from the incoming
+     * ratios, as without a memory. Between Newton iterations a cell moves
+     * little, and its trial phase converges again in a few steps; it starts
+     * with second-order steps (see checkStability_()). The trials still
+     * decide, so the test's answer is that of a test from the incoming
+     * ratios wherever both reach the same stationary points.
+     *
+     * \param last The memory of the cell's last flash, or nullptr.
+     * \param[out] next The memory of this flash.
+     * \return Whether the mixture is single-phase.
+     */
+    template <class FluidState>
+    static bool solve(FluidState& fluid_state,
+                      const Memory* last,
+                      Memory& next,
+                      const MemoryOptions& options,
+                      PTFlashMethod twoPhaseMethod,
+                      Scalar flash_tolerance,
+                      const unsigned eosRegionIdx,
+                      int verbosity = 0)
+    {
+        return solveWithMemory_(fluid_state, last, &next, &options, twoPhaseMethod,
+                                flash_tolerance, eosRegionIdx, verbosity);
+    }
+
+protected:
+    //! solve() with the memory of the cell's last flash where one is given.
+    template <class FluidState>
+    static bool solveWithMemory_(FluidState& fluid_state,
+                                 const Memory* last,
+                                 Memory* next,
+                                 const MemoryOptions* options,
+                                 PTFlashMethod twoPhaseMethod,
+                                 Scalar flash_tolerance,
+                                 const unsigned eosRegionIdx,
+                                 int verbosity)
     {
         using ScalarFluidState = CompositionalFluidState<Scalar, FluidSystem>;
         // Solve on a value-only copy; derivatives are reconstructed on the
@@ -170,7 +259,8 @@ public:
         scalar_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
 
         const auto [is_single_phase, newton_jacobian]
-            = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
+            = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity,
+                           last, next, options);
 
         // Callers warm-start the next flash from these, see flashScalar_().
         if (!is_single_phase) {
@@ -186,6 +276,8 @@ public:
 
         return is_single_phase;
     } //end solve
+
+public:
 
     /*!
      * \brief solve(), started from the cell's previous answer and its derivatives.
@@ -445,13 +537,17 @@ protected:
     }
 
     //! flash_solve_scalar(), also returning the composition Jacobian when
-    //! Newton finished the split.
+    //! Newton finished the split, with the memory of the cell's last flash
+    //! where one is given (see solve() with a memory).
     template <typename FluidState>
     static ScalarFlashResult flashScalar_(FluidState& fluid_state,
                                           PTFlashMethod twoPhaseMethod,
                                           const Scalar flash_tolerance,
                                           const unsigned eosRegionIdx,
-                                          const int verbosity)
+                                          const int verbosity,
+                                          const Memory* last_memory = nullptr,
+                                          Memory* next_memory = nullptr,
+                                          const MemoryOptions* memory_options = nullptr)
     {
         std::optional<NewtonJacobian> newton_jacobian;
         // One parameter cache for every scalar stage: temperature and the
@@ -484,13 +580,25 @@ protected:
                            feed_coefficients);
         const RootCoefficients* feed_on_roots
             = feed_coefficients ? &*feed_coefficients : nullptr;
+        // A cell that comes in single-phase with the memory of a stability
+        // test that found it so starts the trials where they ended then.
+        const bool labelled_single_phase = L_scalar == 0. || L_scalar == 1.;
+        const StabilityTrials* warm_trials
+            = memory_options != nullptr && memory_options->warm_trials && last_memory != nullptr
+                && last_memory->stable && labelled_single_phase
+            ? &last_memory->trials : nullptr;
+        // How the trials of the test of the feed ended, for the next memory.
+        StabilityTrials tested_trials;
+        bool stable_by_test = false;
         if (is_cold_start && !split_from_flash_first) {
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
             }
             phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                 verbosity, &stage_cache,
-                                feed_on_roots);
+                                feed_on_roots, warm_trials,
+                                next_memory != nullptr ? &tested_trials : nullptr);
+            stable_by_test = is_single_phase;
         }
         if (verbosity >= 1) {
             OpmLog::debug(fmt::format("Inputs after stability test are K = [{}], L = [{}], z = [{}], P = {}, and T = {}",
@@ -656,6 +764,13 @@ protected:
             }
         }
         fluid_state.setLvalue(L_scalar);
+        if (next_memory != nullptr) {
+            *next_memory = Memory{};
+            if (stable_by_test) {
+                next_memory->stable = true;
+                next_memory->trials = tested_trials;
+            }
+        }
         return {is_single_phase, newton_jacobian};
     }
 
@@ -1206,11 +1321,17 @@ protected:
      * \param verbosity Level of debug logging.
      * \param feed_coefficients If given, the feed on both cubic roots, which
      *        the trials then do not evaluate again.
+     * \param warm If given, a trial that reached a stationary point away from
+     *        the feed there starts from its ratios there instead of \p K, with
+     *        second-order steps from its first evaluation.
+     * \param[out] ended If given, how the trials ended.
      */
     template <class FlashFluidState, class ComponentVector>
     static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity,
                                     StageCache<FlashFluidState>* stage_cache = nullptr,
-                                    const RootCoefficients* feed_coefficients = nullptr)
+                                    const RootCoefficients* feed_coefficients = nullptr,
+                                    const StabilityTrials* warm = nullptr,
+                                    StabilityTrials* ended = nullptr)
     {
         // The trial composition is evaluated on its candidate phase root. The
         // feed composition supplies the reference fugacities on the opposite
@@ -1226,6 +1347,17 @@ protected:
         typename FlashFluidState::ValueType liquid_trial_sum, vapour_trial_sum;
         ComponentVector vapour_trial_k = K;
         ComponentVector liquid_trial_k = K;
+        const auto warm_start = [warm](const int trial, ComponentVector& trial_k) {
+            if (warm == nullptr || !warm->stationary[trial]) {
+                return stabilityNewtonStart;
+            }
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                trial_k[compIdx] = warm->K[trial][compIdx];
+            }
+            return warmStabilityNewtonStart;
+        };
+        const int vapour_newton_start = warm_start(0, vapour_trial_k);
+        const int liquid_newton_start = warm_start(1, liquid_trial_k);
         // Both trials evaluate the feed; with one real root they share it.
         FeedEvaluation<typename FlashFluidState::ValueType> feed;
 
@@ -1245,7 +1377,8 @@ protected:
                         verbosity,
                         feed_on_root(oilPhaseIdx),
                         stage_cache,
-                        &feed);
+                        &feed,
+                        vapour_newton_start);
         const bool vapour_trial_finds_no_instability
             = (vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial;
 
@@ -1265,9 +1398,18 @@ protected:
                         verbosity,
                         feed_on_root(gasPhaseIdx),
                         stage_cache,
-                        &feed);
+                        &feed,
+                        liquid_newton_start);
         const bool liquid_trial_finds_no_instability
             = (liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial;
+        if (ended != nullptr) {
+            ended->stationary = {!vapour_trial_is_trivial, !liquid_trial_is_trivial};
+            ended->sum = {Opm::getValue(vapour_trial_sum), Opm::getValue(liquid_trial_sum)};
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                ended->K[0][compIdx] = Opm::getValue(vapour_trial_k[compIdx]);
+                ended->K[1][compIdx] = Opm::getValue(liquid_trial_k[compIdx]);
+            }
+        }
 
         // Neither trial phase found a negative tangent-plane distance.
         isStable = liquid_trial_finds_no_instability && vapour_trial_finds_no_instability;
@@ -1497,6 +1639,8 @@ protected:
      * \param verbosity Level of debug logging.
      * \param reference_coefficients If given, the fugacity coefficients of the
      *        feed on that root, which the trial then does not evaluate.
+     * \param newton_start The evaluation from which on second-order steps
+     *        are taken, counting from one.
      */
     template <class FlashFluidState, class ComponentVector>
     static void checkStability_(const FlashFluidState& fluid_state,
@@ -1512,7 +1656,8 @@ protected:
                                 const Dune::FieldVector<Scalar, numComponents>*
                                     reference_coefficients = nullptr,
                                 StageCache<FlashFluidState>* stage_cache = nullptr,
-                                FeedEvaluation<typename FlashFluidState::ValueType>* feed = nullptr)
+                                FeedEvaluation<typename FlashFluidState::ValueType>* feed = nullptr,
+                                const int newton_start = stabilityNewtonStart)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
@@ -1662,7 +1807,7 @@ protected:
             // and tm before it, and tm of the step after it. The first plain
             // steps after an extrapolation skip their logarithms, unless a
             // second-order step follows.
-            const bool takes_newton_step = !newton_rejected && iteration + 1 >= stabilityNewtonStart;
+            const bool takes_newton_step = !newton_rejected && iteration + 1 >= newton_start;
             ComponentVector step(0.);
             FieldType tm = 1. - trial_sum;
             if (extrapolated || takes_newton_step
