@@ -448,6 +448,44 @@ BOOST_AUTO_TEST_CASE(PhasesFromValuesAgreeWithPhaseUpdates)
     BOOST_CHECK_LT(largestDerivative, 1e-9);
 }
 
+BOOST_AUTO_TEST_CASE(RootFromLastRootIsTheClosedFormRoot)
+{
+    // A cache on values that is updated along a path of states solves each
+    // cubic from the root the phase took last; its molar volumes are those
+    // of a fresh cache, which takes the closed form, to round-off: the same
+    // root of the cubic, also where the path crosses between one and three
+    // roots and where the liquid takes the largest root.
+    Scalar largest = 0.0;
+    int steps = 0;
+    for (const auto eos : eosTypes) {
+        initFluidSystem(eos);
+        for (const Scalar T : {280.0, 320.0, 380.0, 450.0, 520.0}) {
+            FluidSystem::ParameterCache<Scalar> kept(0);
+            for (int k = 0; k <= 200; ++k) {
+                // Up and down in pressure, through the composition range.
+                const Scalar s = k / 200.0;
+                const Scalar p = 1e5 + 3e7 * (s < 0.5 ? 2 * s : 2 - 2 * s);
+                const Scalar light = 0.05 + 0.9 * s;
+                const State state {p, T, {0.1, light * 0.9, 1.0 - 0.1 - light * 0.9}};
+                const auto fs = fluidState<Scalar>(state);
+                for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx,
+                                                FluidSystem::gasPhaseIdx}) {
+                    kept.updatePhase(fs, phaseIdx);
+                    FluidSystem::ParameterCache<Scalar> fresh(0);
+                    fresh.updatePhase(fs, phaseIdx);
+                    const Scalar expected = fresh.molarVolume(phaseIdx);
+                    largest = std::max(largest, std::abs(kept.molarVolume(phaseIdx) - expected)
+                                       / expected);
+                    ++steps;
+                }
+            }
+        }
+    }
+    BOOST_TEST_MESSAGE("largest relative difference of " << steps << " molar volumes: "
+                       << largest);
+    BOOST_CHECK_LT(largest, 1e-12);
+}
+
 BOOST_AUTO_TEST_CASE(PhaseMoleFractionsAtOnceEqualOneAtATime)
 {
     initFluidSystem(EOSType::PR);

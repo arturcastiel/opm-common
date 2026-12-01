@@ -35,6 +35,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <type_traits>
 
 namespace Opm
@@ -294,16 +295,25 @@ public:
      * both phases share it. The volume \f$V = Z R T / p\f$ then exceeds the
      * covolume; its floor only acts in an unphysical state.
      *
+     * On values, \p lastRoot, unless null, holds the root of a nearby cubic,
+     * the one the phase took last, or a value that is not positive: Newton's
+     * method from it then gives the root the closed form takes, to round-off,
+     * where it can tell that root apart, see rootFromNearbyRoot_(); the
+     * closed form decides elsewhere. It receives the root taken.
+     *
      * \param fs The fluid state holding the phase's pressure and temperature.
      * \param params The parameter cache holding \f$A\f$, \f$B\f$, \f$m_1\f$ and \f$m_2\f$.
      * \param phaseIdx The phase.
      * \param isGasPhase Whether to take the vapour root when there are three.
+     * \param lastRoot The root of a nearby cubic of the phase, values only.
      */
     template <class FluidState, class Params>
     static typename FluidState::ValueType computeMolarVolume(const FluidState& fs,
                                                           Params& params,
                                                           unsigned phaseIdx,
-                                                          bool isGasPhase)
+                                                          bool isGasPhase,
+                                                          typename FluidState::ValueType* lastRoot
+                                                          = nullptr)
     {
         Valgrind::CheckDefined(fs.temperature(phaseIdx));
         Valgrind::CheckDefined(fs.pressure(phaseIdx));
@@ -331,29 +341,44 @@ public:
         // root of cubic equation
         Evaluation Vm = 0;
         Valgrind::SetUndefined(Vm);
-        Evaluation Z[3] = {0.0, 0.0, 0.0};
-        // Only the root of the phase is computed: the largest for the vapour,
-        // the smallest for the liquid unless it is at or below the covolume.
-        int numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, isGasPhase);
-        if (numSol == 3 && !isGasPhase && !(Z[0] > B)) {
-            numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, /*largest=*/true);
+        Evaluation root = 0.0;
+        bool fromLastRoot = false;
+        if constexpr (std::is_floating_point_v<Evaluation>) {
+            if (lastRoot != nullptr && *lastRoot > 0) {
+                root = *lastRoot;
+                fromLastRoot = rootFromNearbyRoot_(a2, a3, a4, B, isGasPhase, root);
+            }
         }
+        if (!fromLastRoot) {
+            Evaluation Z[3] = {0.0, 0.0, 0.0};
+            // Only the root of the phase is computed: the largest for the vapour,
+            // the smallest for the liquid unless it is at or below the covolume.
+            int numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, isGasPhase);
+            if (numSol == 3 && !isGasPhase && !(Z[0] > B)) {
+                numSol = cubicExtremeRoot(Z, a1, a2, a3, a4, /*largest=*/true);
+            }
 
-        // pick correct root
-        const Evaluation RT_p = R * T / p;
-        // cubicRoots() returns one or three roots; with one, both phase
-        // labels use it.
-        Evaluation root = Z[0];
-        if (numSol == 3) {
-            // the EOS has three intersections with the pressure,
-            // i.e. the molar volume of gas is the largest one and the
-            // molar volume of liquid is the smallest one above the covolume.
-            // A root at or below B is not a phase: its volume is unphysical
-            // and ln(Z - B) is undefined. The cubic is -(1 + m1)(1 + m2) B^2 < 0
-            // at Z = B, so either all three roots exceed B or only Z[2] does;
-            // the middle root, which is unstable, is never taken.
-            root = (isGasPhase || !(Z[0] > B)) ? Z[2] : Z[0];
+            // pick correct root
+            // cubicRoots() returns one or three roots; with one, both phase
+            // labels use it.
+            root = Z[0];
+            if (numSol == 3) {
+                // the EOS has three intersections with the pressure,
+                // i.e. the molar volume of gas is the largest one and the
+                // molar volume of liquid is the smallest one above the covolume.
+                // A root at or below B is not a phase: its volume is unphysical
+                // and ln(Z - B) is undefined. The cubic is -(1 + m1)(1 + m2) B^2 < 0
+                // at Z = B, so either all three roots exceed B or only Z[2] does;
+                // the middle root, which is unstable, is never taken.
+                root = (isGasPhase || !(Z[0] > B)) ? Z[2] : Z[0];
+            }
         }
+        if constexpr (std::is_floating_point_v<Evaluation>) {
+            if (lastRoot != nullptr) {
+                *lastRoot = root;
+            }
+        }
+        const Evaluation RT_p = R * T / p;
         Vm = max(minMolarVolume, root * RT_p);
 
         Valgrind::CheckDefined(Vm);
@@ -468,6 +493,85 @@ public:
     }
 
 private:
+    /*!
+     * \brief The root of the cubic \f$Z^3 + a_2 Z^2 + a_3 Z + a_4\f$ of
+     *        computeMolarVolume() that its closed form takes for the phase,
+     *        by Newton's method from \p root, a root of a nearby cubic.
+     *
+     * The extreme roots are simple roots where the cubic increases. Newton
+     * converges to one quadratically from nearby: once a step is below
+     * 1e-10 of the root, the root is exact to round-off. It is then taken
+     * only where it is certainly the root the closed form takes. Dividing it
+     * out leaves a quadratic: with complex roots it is the only real root;
+     * with real ones it must be clearly the largest, for the vapour, and for
+     * the liquid clearly the smallest and above the covolume \f$B\f$, or
+     * clearly the largest with the smallest clearly below \f$B\f$. Near a
+     * double root, between the others, or without convergence in a few
+     * steps, the closed form decides.
+     *
+     * \return Whether \p root holds that root.
+     */
+    template <class Value>
+    static bool rootFromNearbyRoot_(const Value a2,
+                                    const Value a3,
+                                    const Value a4,
+                                    const Value B,
+                                    const bool isGasPhase,
+                                    Value& root)
+    {
+        constexpr int maxSteps = 8;
+        constexpr Value stepTolerance
+            = std::max(Value(1e-10), Value(100) * std::numeric_limits<Value>::epsilon());
+        // Roots closer than this, relative to their size, are not told apart.
+        constexpr Value separation = 1e-5;
+        Value Z = root;
+        bool converged = false;
+        for (int step = 0; step < maxSteps && !converged; ++step) {
+            const Value F = ((Z + a2) * Z + a3) * Z + a4;
+            const Value slope = (3 * Z + 2 * a2) * Z + a3;
+            if (!(slope > 0)) {
+                return false;
+            }
+            const Value dZ = F / slope;
+            Z -= dZ;
+            converged = std::abs(dZ) <= stepTolerance * std::abs(Z);
+        }
+        if (!converged || !std::isfinite(Z) || !(Z > 0)) {
+            return false;
+        }
+
+        // The quadratic Z'^2 + q1 Z' + q0 of the other two roots.
+        const Value q1 = a2 + Z;
+        const Value q0 = a3 + Z * q1;
+        const Value discriminant = q1 * q1 - 4 * q0;
+        if (!(std::abs(discriminant) > separation * separation * (q1 * q1 + 4 * std::abs(q0)))) {
+            return false;
+        }
+        if (discriminant < 0) {
+            root = Z;
+            return true;
+        }
+        const Value width = std::sqrt(discriminant);
+        const Value low = 0.5 * (-q1 - width);
+        const Value high = 0.5 * (-q1 + width);
+        const Value gap = separation * std::abs(Z);
+        const Value covolumeGap = separation * std::abs(B);
+        bool taken = false;
+        if (Z > high + gap) {
+            // The largest root: the vapour's, and the liquid's when the
+            // smallest is at or below the covolume.
+            taken = isGasPhase || low < B - covolumeGap;
+        }
+        else if (Z < low - gap) {
+            // The smallest root: the liquid's when above the covolume.
+            taken = !isGasPhase && Z > B + covolumeGap;
+        }
+        if (taken) {
+            root = Z;
+        }
+        return taken;
+    }
+
     //! The terms of \f$\ln \phi_i\f$ shared by all components of a phase.
     template <class LhsEval>
     struct PhaseFugacityTerms

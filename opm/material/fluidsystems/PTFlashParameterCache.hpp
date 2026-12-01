@@ -49,6 +49,13 @@
 #include <type_traits>
 #include <utility>
 
+// Whether a cache on values solves each phase's cubic by Newton's method
+// from the root the phase took last, see CubicEOS::computeMolarVolume();
+// zero keeps the closed form throughout.
+#ifndef OPM_CUBIC_ROOT_FROM_LAST_ROOT
+#define OPM_CUBIC_ROOT_FROM_LAST_ROOT 1
+#endif
+
 namespace Opm {
 
 /*!
@@ -101,6 +108,7 @@ public:
             };
         }
 
+        lastRoot_.fill(Scalar{-1.0});
         VmUpToDate_[oilPhaseIdx] = false;
         Valgrind::SetUndefined(Vm_[oilPhaseIdx]);
         Valgrind::SetUndefined(volumeShift_[oilPhaseIdx]);
@@ -518,6 +526,14 @@ protected:
         VmUpToDate_[phaseIdx] = true;
         volumeShift_[phaseIdx] = computeVolumeShift_(fluidState, phaseIdx);
 
+        // On values, the cubic is solved from the root the phase took last.
+        using FluidStateValue = typename FluidState::ValueType;
+        FluidStateValue* lastRoot = nullptr;
+        if constexpr (OPM_CUBIC_ROOT_FROM_LAST_ROOT && std::is_floating_point_v<Scalar>
+                      && std::is_same_v<FluidStateValue, Scalar>) {
+            lastRoot = &lastRoot_[phaseIdx];
+        }
+
         // calculate molar volume of the phase (we will need this for the
         // fugacity coefficients and the density anyway)
         switch (phaseIdx) {
@@ -531,7 +547,8 @@ protected:
                 CubicEOS::computeMolarVolume(fluidState,
                                                  *this,
                                                  phaseIdx,
-                                                 /*isGasPhase=*/true) );
+                                                 /*isGasPhase=*/true,
+                                                 lastRoot) );
             break;
         }
         case oilPhaseIdx: {
@@ -544,7 +561,8 @@ protected:
                 CubicEOS::computeMolarVolume(fluidState,
                                                  *this,
                                                  phaseIdx,
-                                                 /*isGasPhase=*/false) );
+                                                 /*isGasPhase=*/false,
+                                                 lastRoot) );
 
             break;
         }
@@ -585,6 +603,8 @@ protected:
     bool VmUpToDate_[numPhases];
     Scalar Vm_[numPhases];
     Scalar volumeShift_[numPhases];
+    // The root of each phase's last cubic on values; not positive before it.
+    std::array<Scalar, numPhases> lastRoot_;
 
     OilPhaseParams oilPhaseParams_;
     GasPhaseParams gasPhaseParams_;
