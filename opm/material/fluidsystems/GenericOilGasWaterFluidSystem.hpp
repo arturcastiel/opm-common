@@ -35,6 +35,7 @@
 #include <opm/material/Constants.hpp>
 #include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
+#include <opm/material/eos/CubicEOSDerivatives.hpp>
 #include <opm/material/fluidsystems/blackoilpvt/WaterPvtMultiplexer.hpp>
 #include <opm/material/fluidsystems/BaseFluidSystem.hpp>
 #include <opm/material/fluidsystems/PTFlashParameterCache.hpp> // TODO: this is something else need to check
@@ -43,6 +44,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <optional>
 #include <stdexcept>
@@ -692,15 +694,20 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          *        derivatives of their logarithms in the mole fractions of the
          *        phase [and in its pressure].
          *
-         * The derivatives are those of automatic differentiation of
-         * fugacityCoefficients(), the equation of state as it is written, in
-         * one evaluation of the phase whose variables are its own mole
-         * fractions [and its pressure]: a phase depends on nothing else. The
-         * pure-component parameters depend on temperature and pressure only;
-         * without the pressure derivative they are plain numbers, taken from
-         * \p paramCache where it holds them for the phase's temperature and
-         * pressure (PTFlashParameterCache::updatePure()). Nothing else of \p
-         * paramCache is read.
+         * Where the phase is regular, mole fractions in [0, 1], the root of
+         * its cubic above the covolume and the volume floor and every
+         * coefficient inside its limits, the coefficients and derivatives are
+         * those of the code generated from the equation of state by
+         * bin/genCubicEOSDerivatives.py (CubicEOSDerivatives.hpp), from the
+         * phase as \p paramCache holds it after updatePhase(). Elsewhere, and
+         * for a number of components not generated, they are those of
+         * automatic differentiation of fugacityCoefficients(), the equation of
+         * state as it is written, in one evaluation of the phase whose
+         * variables are its own mole fractions [and its pressure]: a phase
+         * depends on nothing else. The pure-component parameters depend on
+         * temperature and pressure only; without the pressure derivative they
+         * are plain numbers there, taken from \p paramCache where it holds
+         * them for the phase's temperature and pressure.
          *
          * \param lnPhiDerivatives Receives \f$\partial \ln\phi_i / \partial x_j\f$
          *                         at [i][j], unless it is null.
@@ -721,6 +728,13 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
                    || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
 
+            if constexpr (CubicEOSDerivatives::available<numComponents>
+                          && std::is_same_v<ParamCacheEval, double> && std::is_same_v<Scalar, double>) {
+                if (generatedDerivatives_(fluidState, paramCache, phaseIdx, fugCoeffs,
+                                          lnPhiDerivatives, lnPhiPressureDerivatives)) {
+                    return;
+                }
+            }
             if (lnPhiDerivatives != nullptr && lnPhiPressureDerivatives != nullptr) {
                 lnPhiDerivatives_<true, true>(fluidState, paramCache, phaseIdx, fugCoeffs,
                                               lnPhiDerivatives, lnPhiPressureDerivatives);
@@ -908,6 +922,87 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                 return mass;
             }
         };
+
+        //! fugacityCoefficientsAndDerivatives() from the generated code, where the
+        //! phase is regular; false where it is not.
+        template <class FluidState, class ParamCache, class Coefficients, class Derivatives>
+        static bool generatedDerivatives_(const FluidState& fluidState,
+                                          const ParamCache& paramCache,
+                                          const unsigned phaseIdx,
+                                          Coefficients& fugCoeffs,
+                                          Derivatives* lnPhiDerivatives,
+                                          Coefficients* lnPhiPressureDerivatives)
+        {
+            constexpr int n = numComponents;
+            std::array<Scalar, n> x, b, s, lnPhi, dp;
+            std::array<Scalar, n * n> a, dx;
+            for (unsigned i = 0; i < n; ++i) {
+                x[i] = scalarValue(fluidState.moleFraction(phaseIdx, i));
+                // the mixing rule clamps a mole fraction to [0, 1]
+                if (!(x[i] >= 0.0 && x[i] <= 1.0)) {
+                    return false;
+                }
+                b[i] = paramCache.Bi(phaseIdx, i);
+                s[i] = volumeShift(i, paramCache.eosRegionIndex());
+                for (unsigned j = 0; j < n; ++j) {
+                    a[i * n + j] = paramCache.aCache(phaseIdx, i, j);
+                }
+            }
+            const Scalar T = scalarValue(fluidState.temperature(phaseIdx));
+            const Scalar p = scalarValue(fluidState.pressure(phaseIdx));
+            const Scalar Vm = paramCache.molarVolume(phaseIdx);
+            const Scalar A = paramCache.A(phaseIdx);
+            const Scalar B = paramCache.B(phaseIdx);
+            // the compressibility factor as CubicEOS computes it
+            const Scalar Z = p * Vm / (Constants<Scalar>::R * T);
+            if (!(Vm > CubicEOS::minMolarVolume) || !(Z > B)) {
+                return false;
+            }
+            const Scalar m1 = paramCache.m1(phaseIdx);
+            const Scalar m2 = paramCache.m2(phaseIdx);
+            if (lnPhiDerivatives != nullptr && lnPhiPressureDerivatives != nullptr) {
+                CubicEOSDerivatives::lnPhiDerivatives<n, true, true>(
+                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
+                    lnPhi.data(), dx.data(), dp.data());
+            }
+            else if (lnPhiDerivatives != nullptr) {
+                CubicEOSDerivatives::lnPhiDerivatives<n, true, false>(
+                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
+                    lnPhi.data(), dx.data(), dp.data());
+            }
+            else if (lnPhiPressureDerivatives != nullptr) {
+                CubicEOSDerivatives::lnPhiDerivatives<n, false, true>(
+                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
+                    lnPhi.data(), dx.data(), dp.data());
+            }
+            else {
+                CubicEOSDerivatives::lnPhiDerivatives<n, false, false>(
+                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
+                    lnPhi.data(), dx.data(), dp.data());
+            }
+            for (unsigned i = 0; i < n; ++i) {
+                const Scalar coefficient = std::exp(lnPhi[i]);
+                // a coefficient at its limits is clamped by CubicEOS
+                if (!(coefficient >= CubicEOS::minFugacityCoefficient
+                      && coefficient <= CubicEOS::maxFugacityCoefficient)) {
+                    return false;
+                }
+                fugCoeffs[i] = coefficient * paramCache.volumeTranslationFactor(phaseIdx, i);
+            }
+            if (lnPhiDerivatives != nullptr) {
+                for (unsigned i = 0; i < n; ++i) {
+                    for (unsigned j = 0; j < n; ++j) {
+                        (*lnPhiDerivatives)[i][j] = dx[i * n + j];
+                    }
+                }
+            }
+            if (lnPhiPressureDerivatives != nullptr) {
+                for (unsigned i = 0; i < n; ++i) {
+                    (*lnPhiPressureDerivatives)[i] = dp[i];
+                }
+            }
+            return true;
+        }
 
         //! fugacityCoefficientsAndDerivatives() with the derivatives asked for.
         template <bool withComposition, bool withPressure, class FluidState, class ParamCache,

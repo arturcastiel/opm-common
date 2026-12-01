@@ -1441,6 +1441,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/densead/EvaluationSpecializations.hpp
   opm/material/densead/Math.hpp
   opm/material/eos/CubicEOS.hpp
+  opm/material/eos/CubicEOSDerivatives.hpp
   opm/material/eos/CubicEOSParams.hpp
   opm/material/eos/PRParams.hpp
   opm/material/eos/PengRobinson.hpp

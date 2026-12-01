@@ -54,6 +54,7 @@ class CubicEOS
 
     static constexpr Scalar R = Constants<Scalar>::R;
 
+public:
     // The fugacity coefficient is clamped so a vanishing mole fraction still
     // yields a usable fugacity; the molar volume is floored so that it stays
     // positive in an unphysical state.
