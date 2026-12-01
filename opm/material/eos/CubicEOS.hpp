@@ -500,8 +500,12 @@ private:
      *        by Newton's method from \p root, a root of a nearby cubic.
      *
      * The extreme roots are simple roots where the cubic increases. Newton
-     * converges to one quadratically from nearby: once a step is below
-     * 1e-10 of the root, the root is exact to round-off. It is then taken
+     * converges to one quadratically from nearby, the error e of a step
+     * leaving at most \f$C e^2\f$ with \f$C = F'' / (2 F')\f$ at the root.
+     * With the other roots at least a relative separation \f$\delta\f$ away,
+     * \f$C \lesssim 1 / (\delta Z)\f$, so a step below
+     * \f$\sqrt{\varepsilon \delta}\, Z\f$ leaves the root exact to round-off
+     * \f$\varepsilon\f$. It is then taken
      * only where it is certainly the root the closed form takes. Dividing it
      * out leaves a quadratic: with complex roots it is the only real root;
      * with real ones it must be clearly the largest, for the vapour, and for
@@ -521,10 +525,9 @@ private:
                                     Value& root)
     {
         constexpr int maxSteps = 8;
-        constexpr Value stepTolerance
-            = std::max(Value(1e-10), Value(100) * std::numeric_limits<Value>::epsilon());
         // Roots closer than this, relative to their size, are not told apart.
         constexpr Value separation = 1e-5;
+        const Value stepTolerance = std::sqrt(std::numeric_limits<Value>::epsilon() * separation);
         Value Z = root;
         bool converged = false;
         for (int step = 0; step < maxSteps && !converged; ++step) {
