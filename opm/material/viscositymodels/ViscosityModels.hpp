@@ -119,12 +119,16 @@ public:
 
         const LhsEval rho_pc = 1.0 / sumVolume;
         const LhsEval rho_r = Opm::decay<LhsEval>(molarDensity) / rho_pc;
+        // The integer powers as products: a power on an evaluation takes two
+        // general powers, one for the value and one for the derivatives.
+        const LhsEval p_ca2 = xsum_p_ca * xsum_p_ca;
         const LhsEval zeta_tot
-            = Opm::pow(xsum_T_c / (Opm::pow(xsum_Mm, 3.0) * Opm::pow(xsum_p_ca, 4.0)), 1.0 / 6.0);
+            = Opm::pow(xsum_T_c / (xsum_Mm * xsum_Mm * xsum_Mm * (p_ca2 * p_ca2)), 1.0 / 6.0);
         const LhsEval sumLBC = evaluateLbcDensityPolynomial_(rho_r);
+        const LhsEval sumLBC2 = sumLBC * sumLBC;
 
         // The correlation returns mPa s; viscosity is represented in Pa s.
-        const LhsEval mu = (my0 + (Opm::pow(sumLBC, 4.0) - 1e-4) / zeta_tot) * prefix::milli;
+        const LhsEval mu = (my0 + (sumLBC2 * sumLBC2 - 1e-4) / zeta_tot) * prefix::milli;
 
         if (mu <= 0.) {
             throw NumericalProblem("LBC correlation produced a non-positive viscosity; "
