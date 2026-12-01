@@ -376,6 +376,97 @@ public:
 
     }
 
+    /*!
+     * \brief The derivatives of the molar volume of computeMolarVolume() in
+     *        the mole fractions of the phase and in its pressure, at fixed
+     *        temperature, on values.
+     *
+     * The mole fractions are the independent variables, as in
+     * computeFugacityCoefficientsAndDerivatives(): with
+     * \f$S_j = \sum_k A_{jk} x_k\f$, \f$\partial A / \partial x_j = 2 S_j\f$ and
+     * \f$\partial B / \partial x_j = B_j\f$. \f$A_{jk}\f$ and \f$B_j\f$ are
+     * proportional to the pressure, so \f$\partial A / \partial p = A / p\f$
+     * and \f$\partial B / \partial p = B / p\f$. The cubic
+     * \f$F(Z, A, B) = 0\f$ of computeMolarVolume() gives
+     *
+     * \f[ dZ = -\frac{F_A\, dA + F_B\, dB}{F_Z}, \f]
+     *
+     * and \f$V = Z R T / p\f$ gives
+     * \f$\partial V / \partial p = (R T / p)\, \partial Z / \partial p - V / p\f$.
+     * These are the derivatives that solving the cubic on evaluations
+     * carries through its closed form, to round-off. As there, a mole
+     * fraction outside \f$[0, 1]\f$ does not enter the mixing rule, and a
+     * molar volume at its floor does not move.
+     *
+     * \param volumeDerivatives Receives \f$\partial V / \partial x_j\f$ at j.
+     * \param pressureDerivative Receives \f$\partial V / \partial p\f$.
+     * \return Whether the derivatives exist: not where \f$F_Z\f$ vanishes, at
+     *         a double root of the cubic, where the closed form decides.
+     */
+    template <class FluidState, class Params, class Derivatives>
+    static bool computeMolarVolumeDerivatives(const FluidState& fs,
+                                              const Params& params,
+                                              unsigned phaseIdx,
+                                              Derivatives& volumeDerivatives,
+                                              typename FluidState::ValueType& pressureDerivative)
+    {
+        using Value = typename FluidState::ValueType;
+        static_assert(std::is_floating_point_v<Value>,
+                      "The derivatives are those of a value-only evaluation");
+
+        const Value Vm = params.molarVolume(phaseIdx);
+        if (!(Vm > minMolarVolume)) {
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                volumeDerivatives[compIdx] = 0.0;
+            }
+            pressureDerivative = 0.0;
+            return true;
+        }
+
+        const Value T = fs.temperature(phaseIdx);
+        const Value p = fs.pressure(phaseIdx);
+        const Value A = params.A(phaseIdx);
+        const Value B = params.B(phaseIdx);
+        const Value m1 = params.m1(phaseIdx);
+        const Value m2 = params.m2(phaseIdx);
+        const Value RT = R * T;
+        const Value Z = p * Vm / RT;
+
+        // The cubic of computeMolarVolume() and its partial derivatives.
+        const Value c2 = (m1 + m2 - 1) * B - 1;
+        const Value c1 = A + m1 * m2 * B * B - (m1 + m2) * B * (B + 1);
+        const Value FZ = (3 * Z + 2 * c2) * Z + c1;
+        if (!(FZ != 0.0) || !std::isfinite(FZ)) {
+            return false;
+        }
+        const Value FA = Z - B;
+        const Value FB = (m1 + m2 - 1) * Z * Z
+            + (2 * m1 * m2 * B - (m1 + m2) * (2 * B + 1)) * Z - (A + m1 * m2 * (3 * B + 2) * B);
+        const Value RT_p = RT / p;
+
+        // The mixing rule takes the mole fractions in [0, 1].
+        std::array<Value, numComponents> mixed;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Value x = fs.moleFraction(phaseIdx, compIdx);
+            mixed[compIdx] = std::max(Value{0.0}, std::min(Value{1.0}, x));
+        }
+        for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+            if (mixed[compJIdx] != fs.moleFraction(phaseIdx, compJIdx)) {
+                volumeDerivatives[compJIdx] = 0.0;
+                continue;
+            }
+            Value S = 0.0;
+            for (unsigned compKIdx = 0; compKIdx < numComponents; ++compKIdx) {
+                S += params.aCache(phaseIdx, compJIdx, compKIdx) * mixed[compKIdx];
+            }
+            const Value Aj = 2 * S;
+            const Value Bj = params.Bi(phaseIdx, compJIdx);
+            volumeDerivatives[compJIdx] = -RT_p * (FA * Aj + FB * Bj) / FZ;
+        }
+        pressureDerivative = -RT_p * (FA * A + FB * B) / (FZ * p) - Vm / p;
+        return true;
+    }
+
 private:
     //! The terms of \f$\ln \phi_i\f$ shared by all components of a phase.
     template <class LhsEval>

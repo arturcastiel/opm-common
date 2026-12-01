@@ -377,6 +377,77 @@ BOOST_AUTO_TEST_CASE(MolarVolumeDerivativesFromTheCubic)
     BOOST_CHECK_LT(largest, 1e-10);
 }
 
+BOOST_AUTO_TEST_CASE(PhasesFromValuesAgreeWithPhaseUpdates)
+{
+    // The molar volumes and volume shifts of both phases from the equation of
+    // state on values agree with those of updatePhase() to round-off, values
+    // and derivatives; with a temperature that carries a derivative they are
+    // those of updatePhase().
+    Scalar largestValue = 0.0;
+    Scalar largestDerivative = 0.0;
+    const auto compare = [&](const Eval& expected, const Eval& actual) {
+        const Scalar value = std::abs(expected.value());
+        largestValue = std::max(largestValue, std::abs(actual.value() - expected.value())
+                                / std::max(value, 1e-300));
+        for (int i = 0; i < Eval::numVars; ++i) {
+            const Scalar scale = std::max(std::abs(expected.derivative(i)), 1e-12 * value);
+            largestDerivative = std::max(largestDerivative,
+                                         std::abs(actual.derivative(i) - expected.derivative(i))
+                                         / std::max(scale, 1e-300));
+        }
+    };
+    for (const auto eos : eosTypes) {
+        initFluidSystem(eos);
+        for (const auto& s : states) {
+            auto fs = fluidState<Eval>(s);
+            // A gas phase of another composition than the oil phase.
+            std::array<Eval, numComponents> y;
+            Eval sum = 0.0;
+            for (int c = 0; c < numComponents; ++c) {
+                y[c] = fs.moleFraction(FluidSystem::gasPhaseIdx, c) * (1.0 + 0.3 * c);
+                sum += y[c];
+            }
+            for (int c = 0; c < numComponents; ++c) {
+                y[c] /= sum;
+            }
+            fs.setMoleFractions(FluidSystem::gasPhaseIdx, y);
+
+            FluidSystem::ParameterCache<Eval> expected(0);
+            expected.updatePhase(fs, FluidSystem::oilPhaseIdx);
+            expected.updatePhase(fs, FluidSystem::gasPhaseIdx);
+            FluidSystem::ParameterCache<Eval> fromValues(0);
+            fromValues.updatePhasesFromValues(fs);
+            for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                compare(expected.molarVolume(phaseIdx), fromValues.molarVolume(phaseIdx));
+                compare(expected.correctedMolarVolume(phaseIdx),
+                        fromValues.correctedMolarVolume(phaseIdx));
+                BOOST_CHECK_LT(std::abs(fromValues.phaseVolumeShift(phaseIdx).value()
+                                        - expected.phaseVolumeShift(phaseIdx).value()),
+                               1e-13 * std::abs(expected.molarVolume(phaseIdx).value()));
+            }
+
+            // A temperature with a derivative: updatePhase() itself.
+            auto thermal = fs;
+            thermal.setTemperature(Eval::createVariable(s.temperature, Eval::numVars - 1));
+            FluidSystem::ParameterCache<Eval> thermalExpected(0);
+            thermalExpected.updatePhase(thermal, FluidSystem::oilPhaseIdx);
+            thermalExpected.updatePhase(thermal, FluidSystem::gasPhaseIdx);
+            FluidSystem::ParameterCache<Eval> thermalFromValues(0);
+            thermalFromValues.updatePhasesFromValues(thermal);
+            for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                BOOST_CHECK(sameBits(thermalExpected.molarVolume(phaseIdx),
+                                     thermalFromValues.molarVolume(phaseIdx)));
+                BOOST_CHECK(sameBits(thermalExpected.phaseVolumeShift(phaseIdx),
+                                     thermalFromValues.phaseVolumeShift(phaseIdx)));
+            }
+        }
+    }
+    BOOST_TEST_MESSAGE("largest relative difference of the values: " << largestValue
+                       << ", of the derivatives: " << largestDerivative);
+    BOOST_CHECK_LT(largestValue, 1e-13);
+    BOOST_CHECK_LT(largestDerivative, 1e-9);
+}
+
 BOOST_AUTO_TEST_CASE(PhaseMoleFractionsAtOnceEqualOneAtATime)
 {
     initFluidSystem(EOSType::PR);

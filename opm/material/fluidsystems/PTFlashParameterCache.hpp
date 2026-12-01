@@ -33,15 +33,21 @@
 #include <opm/common/Exceptions.hpp>
 #include <opm/material/constraintsolvers/FlashStatistics.hpp>
 
+#include <opm/material/Constants.hpp>
+#include <opm/material/common/MathToolbox.hpp>
 #include <opm/material/common/Valgrind.hpp>
+#include <opm/material/fluidstates/CompositionalFluidState.hpp>
 #include <opm/material/fluidsystems/ParameterCacheBase.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
 #include <opm/material/eos/CubicEOSParams.hpp>
 
 #include <fmt/format.h>
 
+#include <array>
 #include <cassert>
 #include <stdexcept>
+#include <type_traits>
+#include <utility>
 
 namespace Opm {
 
@@ -146,6 +152,93 @@ public:
 
         // update the phase's molar volume
         updateMolarVolume_(fluidState, phaseIdx);
+    }
+
+    /*!
+     * \brief The molar volumes and volume shifts of the oil and the gas
+     *        phase, as updatePhase() of each gives them, with the equation
+     *        of state solved on values.
+     *
+     * A parameter cache on the values of the fluid state solves the cubic of
+     * each phase; its molar volume then takes the derivatives that
+     * CubicEOS::computeMolarVolumeDerivatives() gives in the phase's mole
+     * fractions and pressure, combined with the derivatives of those in the
+     * fluid state, and the volume shift \f$\sum_c x_c s_c b_c\f$ those of the
+     * mole fractions, as its covolumes \f$b_c\f$ do not depend on the
+     * pressure. Values and derivatives are those of updatePhase() to
+     * round-off, without carrying the derivatives through the pure-component
+     * parameters, the mixing rule and the closed form of the cubic.
+     *
+     * Only molarVolume(), phaseVolumeShift() and correctedMolarVolume() of
+     * the two phases are updated; the mixture and pure-component parameters
+     * are not. A temperature with derivatives, or a phase whose cubic has a
+     * double root, is updated by updatePhase().
+     */
+    template <class FluidState>
+    void updatePhasesFromValues(const FluidState& fluidState)
+    {
+        if constexpr (std::is_floating_point_v<Scalar>) {
+            updatePhase(fluidState, oilPhaseIdx);
+            updatePhase(fluidState, gasPhaseIdx);
+        }
+        else {
+            using Value = std::remove_cvref_t<decltype(scalarValue(std::declval<Scalar>()))>;
+            using ValueCubicEOS = Opm::CubicEOS<Value, FluidSystem>;
+            PTFlashParameterCache<Value, FluidSystem> values(eosRegionIdx_);
+            CompositionalFluidState<Value, FluidSystem, /*storeEnthalpy=*/false> valueState;
+            for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
+                                            static_cast<unsigned>(gasPhaseIdx)}) {
+                const Scalar T = decay<Scalar>(fluidState.temperature(phaseIdx));
+                bool temperatureVaries = false;
+                for (int i = 0; i < T.size(); ++i) {
+                    temperatureVaries = temperatureVaries || T.derivative(i) != 0.0;
+                }
+                if (temperatureVaries) {
+                    updatePhase(fluidState, phaseIdx);
+                    continue;
+                }
+                const Scalar p = decay<Scalar>(fluidState.pressure(phaseIdx));
+                std::array<Scalar, FluidSystem::numComponents> x;
+                std::array<Value, FluidSystem::numComponents> xValues;
+                for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
+                    x[compIdx] = decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx));
+                    xValues[compIdx] = scalarValue(x[compIdx]);
+                }
+                valueState.setTemperature(scalarValue(T));
+                valueState.setPressure(phaseIdx, scalarValue(p));
+                valueState.setMoleFractions(phaseIdx, xValues);
+                values.updatePhase(valueState, phaseIdx);
+
+                std::array<Value, FluidSystem::numComponents> volumeDerivatives;
+                Value pressureDerivative;
+                if (!ValueCubicEOS::computeMolarVolumeDerivatives(valueState, values, phaseIdx,
+                                                                   volumeDerivatives,
+                                                                   pressureDerivative)) {
+                    updatePhase(fluidState, phaseIdx);
+                    continue;
+                }
+
+                // The derivatives by the chain rule; the values afterwards.
+                Scalar Vm = pressureDerivative * p;
+                Scalar shift = 0.0;
+                const Value RT_p = Constants<Value>::R * scalarValue(T) / scalarValue(p);
+                for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
+                    Vm += volumeDerivatives[compIdx] * x[compIdx];
+                    const Value componentShift = phaseIdx == static_cast<unsigned>(oilPhaseIdx)
+                        ? values.oilPhaseParams().volumeShift(compIdx)
+                        : values.gasPhaseParams().volumeShift(compIdx);
+                    if (componentShift != 0) {
+                        shift += (componentShift * (values.Bi(phaseIdx, compIdx) * RT_p))
+                            * x[compIdx];
+                    }
+                }
+                Vm.setValue(values.molarVolume(phaseIdx));
+                shift.setValue(values.phaseVolumeShift(phaseIdx));
+                Vm_[phaseIdx] = Vm;
+                volumeShift_[phaseIdx] = shift;
+                VmUpToDate_[phaseIdx] = true;
+            }
+        }
     }
 
     //! \copydoc ParameterCacheBase::updateSingleMoleFraction
