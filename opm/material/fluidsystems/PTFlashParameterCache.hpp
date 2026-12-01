@@ -42,18 +42,26 @@
 
 #include <cassert>
 #include <stdexcept>
+#include <type_traits>
 
 namespace Opm {
 
 /*!
  * \ingroup Fluidsystems
  * \brief Specifies the parameter cache used by the SPE-5 fluid system.
+ *
+ * \tparam PureScalar The type of the pure-component parameters of the
+ *         equation of state, see CubicEOSParams: Scalar, or a plain
+ *         floating-point type for a fluid state whose values carry
+ *         derivatives in the phase compositions only. updatePhase() then
+ *         throws std::logic_error where the temperature or the pressure has
+ *         a nonzero derivative.
  */
-template <class Scalar, class FluidSystem>
+template <class Scalar, class FluidSystem, class PureScalar = Scalar>
 class PTFlashParameterCache
-    : public Opm::ParameterCacheBase<PTFlashParameterCache<Scalar, FluidSystem> >
+    : public Opm::ParameterCacheBase<PTFlashParameterCache<Scalar, FluidSystem, PureScalar> >
 {
-    using ThisType = PTFlashParameterCache<Scalar, FluidSystem>;
+    using ThisType = PTFlashParameterCache<Scalar, FluidSystem, PureScalar>;
     using ParentType = Opm::ParameterCacheBase<ThisType>;
     using CubicEOS = Opm::CubicEOS<Scalar, FluidSystem>;
 
@@ -74,10 +82,10 @@ class PTFlashParameterCache
 
 public:
     //! The cached parameters for the oil phase
-    using OilPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, oilPhaseIdx>;
+    using OilPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, oilPhaseIdx, PureScalar>;
 
     //! The cached parameters for the gas phase
-    using GasPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, gasPhaseIdx>;
+    using GasPhaseParams = Opm::CubicEOSParams<Scalar, FluidSystem, gasPhaseIdx, PureScalar>;
 
     /*!
      * \brief Create a cache for the equation of state of a reservoir EOS region.
@@ -148,6 +156,43 @@ public:
         updateMolarVolume_(fluidState, phaseIdx);
     }
 
+    /*!
+     * \brief Updates the pure-component parameters of a phase only, which
+     *        depend on its temperature and pressure; its mixture parameters
+     *        and molar volume are not updated.
+     */
+    template <class FluidState>
+    void updatePure(const FluidState& fluidState, unsigned phaseIdx)
+    {
+        assert ((phaseIdx == static_cast<unsigned int>(oilPhaseIdx)) ||
+                (phaseIdx == static_cast<unsigned int>(gasPhaseIdx)));
+        updatePure_(fluidState, phaseIdx);
+        VmUpToDate_[phaseIdx] = false;
+    }
+
+    /*!
+     * \brief Takes the pure-component parameters of a phase from another
+     *        cache with parameters of the same type, where that cache holds
+     *        them for the temperature and pressure of the phase in \p
+     *        fluidState; updatePhase() then keeps them.
+     *
+     * \return Whether they were taken.
+     */
+    template <class OtherScalar, class FluidState>
+    bool takePure(const PTFlashParameterCache<OtherScalar, FluidSystem, PureScalar>& other,
+                  const FluidState& fluidState,
+                  unsigned phaseIdx)
+    {
+        const PureScalar T = pureValue_(decay<Scalar>(fluidState.temperature(phaseIdx)));
+        const PureScalar p = pureValue_(decay<Scalar>(fluidState.pressure(phaseIdx)));
+        switch (phaseIdx)
+        {
+        case oilPhaseIdx: return oilPhaseParams_.takePure(other.oilPhaseParams(), T, p);
+        case gasPhaseIdx: return gasPhaseParams_.takePure(other.gasPhaseParams(), T, p);
+        default: return false;
+        }
+    }
+
     //! \copydoc ParameterCacheBase::updateSingleMoleFraction
     template <class FluidState>
     void updateSingleMoleFraction(const FluidState& fluidState,
@@ -189,7 +234,7 @@ public:
         };
     }
 
-    Scalar Bi(unsigned phaseIdx, unsigned compIdx) const
+    PureScalar Bi(unsigned phaseIdx, unsigned compIdx) const
     {
         switch (phaseIdx)
         {
@@ -205,7 +250,7 @@ public:
      * \brief The volume-translation factor \f$\exp(-s_i B_i)\f$ of a
      *        component's fugacity coefficient in a phase.
      */
-    Scalar volumeTranslationFactor(unsigned phaseIdx, unsigned compIdx) const
+    PureScalar volumeTranslationFactor(unsigned phaseIdx, unsigned compIdx) const
     {
         switch (phaseIdx)
         {
@@ -248,7 +293,7 @@ public:
      * \param compIdx The component phase of interest
      * \param compJIdx Additional component index
      */
-    Scalar aCache(unsigned phaseIdx, unsigned compIdx, unsigned compJIdx) const
+    PureScalar aCache(unsigned phaseIdx, unsigned compIdx, unsigned compJIdx) const
     {
         switch (phaseIdx)
         {
@@ -366,6 +411,32 @@ protected:
         throw std::logic_error(message);
     }
 
+    [[noreturn, gnu::noinline, gnu::cold]]
+    static void throwDroppedDerivative_()
+    {
+        throw std::logic_error("The pure-component parameters of the equation of state are "
+                               "plain numbers; the temperature and the pressure cannot carry "
+                               "derivatives");
+    }
+
+    //! A temperature or a pressure in the type of the pure-component parameters.
+    static PureScalar pureValue_(const Scalar& value)
+    {
+        if constexpr (std::is_same_v<PureScalar, Scalar>) {
+            return value;
+        }
+        else {
+            if constexpr (!std::is_floating_point_v<Scalar>) {
+                for (int idx = 0; idx < value.size(); ++idx) {
+                    if (value.derivative(idx) != 0.0) {
+                        throwDroppedDerivative_();
+                    }
+                }
+            }
+            return scalarValue(value);
+        }
+    }
+
     /*!
      * \brief Update all parameters of a phase which only depend on
      *        temperature and/or pressure.
@@ -375,8 +446,8 @@ protected:
     template <class FluidState>
     void updatePure_(const FluidState& fluidState, unsigned phaseIdx)
     {
-        Scalar T = decay<Scalar>(fluidState.temperature(phaseIdx));
-        Scalar p = decay<Scalar>(fluidState.pressure(phaseIdx));
+        const PureScalar T = pureValue_(decay<Scalar>(fluidState.temperature(phaseIdx)));
+        const PureScalar p = pureValue_(decay<Scalar>(fluidState.pressure(phaseIdx)));
 
         // Kept when current; otherwise the other phase may hold them already.
         switch (phaseIdx)
@@ -476,7 +547,7 @@ protected:
                 if (componentShift == 0) {
                     continue;
                 }
-                const Scalar b = decay<Scalar>(params.Bi(compIdx)) * RT_p;
+                const Scalar b = params.Bi(compIdx) * RT_p;
                 shift += decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx))
                        * componentShift * b;
             }

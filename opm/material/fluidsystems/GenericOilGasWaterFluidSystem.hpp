@@ -205,8 +205,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         static constexpr int gasCompIdx = 1;
         static constexpr int compositionSwitchIdx = -1; // equil initializer
 
-        template <class ValueType>
-        using ParameterCache = Opm::PTFlashParameterCache<ValueType, GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>>;
+        //! The parameter cache; PureType is that of the pure-component
+        //! parameters of the equation of state, see PTFlashParameterCache.
+        template <class ValueType, class PureType = ValueType>
+        using ParameterCache = Opm::PTFlashParameterCache<ValueType, GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>, PureType>;
         using ViscosityModel = Opm::ViscosityModels<Scalar, GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>>;
         using CubicEOS = Opm::CubicEOS<Scalar, GenericOilGasWaterFluidSystem<Scalar, NumComp, enableWater>>;
         using WaterPvt = WaterPvtMultiplexer<Scalar>;
@@ -628,9 +630,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          * temperature, so it cancels from the equilibrium ratios and leaves
          * the phase split untouched.
          */
-        template <class FluidState, class LhsEval = typename FluidState::ValueType, class ParamCacheEval = LhsEval>
+        template <class FluidState, class LhsEval = typename FluidState::ValueType,
+                  class ParamCacheEval = LhsEval, class PureEval = ParamCacheEval>
         static LhsEval fugacityCoefficient(const FluidState& fluidState,
-                                           const ParameterCache<ParamCacheEval>& paramCache,
+                                           const ParameterCache<ParamCacheEval, PureEval>& paramCache,
                                            unsigned phaseIdx,
                                            unsigned compIdx)
         {
@@ -656,9 +659,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          *
          * \param fugCoeffs Receives the coefficient of component i at index i.
          */
-        template <class FluidState, class Coefficients, class ParamCacheEval>
+        template <class FluidState, class Coefficients, class ParamCacheEval,
+                  class PureEval = ParamCacheEval>
         static void fugacityCoefficients(const FluidState& fluidState,
-                                         const ParameterCache<ParamCacheEval>& paramCache,
+                                         const ParameterCache<ParamCacheEval, PureEval>& paramCache,
                                          unsigned phaseIdx,
                                          Coefficients& fugCoeffs)
         {

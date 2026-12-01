@@ -46,9 +46,25 @@
 namespace Opm
 {
 
-template <class Scalar, class FluidSystem, unsigned phaseIdx>
+/*!
+ * \brief The parameters of a two-parameter cubic equation of state for one
+ *        phase: the pure-component \f$A_i\f$, \f$B_i\f$, \f$A_{ij}\f$ and
+ *        volume-translation factors, which depend on temperature and pressure
+ *        only, and the mixture \f$A\f$, \f$B\f$, which also depend on the
+ *        phase composition.
+ *
+ * \tparam Scalar The type of the mixture parameters.
+ * \tparam PureScalar The type of the pure-component parameters: Scalar, or a
+ *         plain floating-point type where Scalar carries derivatives in the
+ *         composition only, at a constant temperature and pressure, so that
+ *         the parameters do not carry derivatives that are zero.
+ */
+template <class Scalar, class FluidSystem, unsigned phaseIdx, class PureScalar = Scalar>
 class CubicEOSParams
 {
+    static_assert(std::is_same_v<PureScalar, Scalar> || std::is_floating_point_v<PureScalar>,
+                  "The pure-component parameters are of the mixture type or plain numbers");
+
     enum { numComponents = FluidSystem::numComponents };
 
     static constexpr Scalar R = Constants<Scalar>::R;
@@ -83,7 +99,7 @@ public:
      * composition updates of a flash, which share its temperature and
      * pressure, compute them once.
      */
-    void updatePure(Scalar temperature, Scalar pressure)
+    void updatePure(PureScalar temperature, PureScalar pressure)
     {
         Valgrind::CheckDefined(temperature);
         Valgrind::CheckDefined(pressure);
@@ -94,7 +110,7 @@ public:
         pureUpToDate_ = false;
 
         bool computed = false;
-        if constexpr (!std::is_floating_point_v<Scalar>) {
+        if constexpr (!std::is_floating_point_v<PureScalar>) {
             computed = updatePureNarrow_(temperature, pressure);
         }
         if (!computed) {
@@ -116,7 +132,7 @@ public:
      * \brief Whether the pure-component parameters are those of this
      *        temperature and pressure.
      */
-    bool pureIsCurrent(const Scalar& temperature, const Scalar& pressure) const
+    bool pureIsCurrent(const PureScalar& temperature, const PureScalar& pressure) const
     {
         return pureUpToDate_ && temperature == pureTemperature_ && pressure == purePressure_;
     }
@@ -124,14 +140,15 @@ public:
     /*!
      * \brief Takes the pure-component parameters of another phase when that
      *        phase holds them for this temperature, pressure, equation of
-     *        state and EOS region; they do not depend on the phase.
+     *        state and EOS region; they do not depend on the phase, nor on
+     *        the type of the mixture parameters.
      *
      * \return Whether they were taken.
      */
-    template <unsigned otherPhaseIdx>
-    bool takePure(const CubicEOSParams<Scalar, FluidSystem, otherPhaseIdx>& other,
-                  const Scalar& temperature,
-                  const Scalar& pressure)
+    template <class OtherScalar, unsigned otherPhaseIdx>
+    bool takePure(const CubicEOSParams<OtherScalar, FluidSystem, otherPhaseIdx, PureScalar>& other,
+                  const PureScalar& temperature,
+                  const PureScalar& pressure)
     {
         if (!other.pureUpToDate_ || other.EosType_ != EosType_
             || other.eosRegionIdx_ != eosRegionIdx_
@@ -199,18 +216,18 @@ public:
         updateMix(fs);
     }
 
-    Scalar aCache(unsigned compIIdx, unsigned compJIdx ) const
+    PureScalar aCache(unsigned compIIdx, unsigned compJIdx ) const
     {
         return aCache_[compIIdx][compJIdx];
     }
 
-    void setAi(Scalar value, unsigned compIdx)
+    void setAi(PureScalar value, unsigned compIdx)
     {
         Ai_[compIdx] = value;
         pureUpToDate_ = false;
     }
 
-    void setBi(Scalar value, unsigned compIdx)
+    void setBi(PureScalar value, unsigned compIdx)
     {
         Bi_[compIdx] = value;
         pureUpToDate_ = false;
@@ -221,7 +238,7 @@ public:
      *        component's fugacity coefficient (SSHIFT \f$s_i\f$), as of the
      *        last updatePure().
      */
-    Scalar volumeTranslationFactor(unsigned compIdx) const
+    PureScalar volumeTranslationFactor(unsigned compIdx) const
     {
         return translation_[compIdx];
     }
@@ -235,12 +252,12 @@ public:
         return volumeShift_[compIdx];
     }
 
-    Scalar Ai(unsigned compIdx) const
+    PureScalar Ai(unsigned compIdx) const
     {
         return Ai_[compIdx];
     }
 
-    Scalar Bi(unsigned compIdx) const
+    PureScalar Bi(unsigned compIdx) const
     {
         return Bi_[compIdx];
     }
@@ -296,12 +313,12 @@ public:
     }
 
 protected:
-    std::array<Scalar, numComponents> Ai_;
-    std::array<Scalar, numComponents> Bi_;
+    std::array<PureScalar, numComponents> Ai_;
+    std::array<PureScalar, numComponents> Bi_;
     Scalar A_;
     Scalar B_;
-    std::array<std::array<Scalar, numComponents>, numComponents> aCache_;
-    std::array<Scalar, numComponents> translation_;
+    std::array<std::array<PureScalar, numComponents>, numComponents> aCache_;
+    std::array<PureScalar, numComponents> translation_;
     std::array<std::remove_cvref_t<decltype(FluidSystem::volumeShift(0u, 0u))>, numComponents>
         volumeShift_{};
 
@@ -309,8 +326,8 @@ protected:
     unsigned eosRegionIdx_{0};
 
     // The temperature and pressure of the last completed updatePure().
-    Scalar pureTemperature_;
-    Scalar purePressure_;
+    PureScalar pureTemperature_;
+    PureScalar purePressure_;
     bool pureUpToDate_ = false;
 
 private:
@@ -399,7 +416,7 @@ private:
      *
      * \return Whether they were computed: false with more derivatives.
      */
-    bool updatePureNarrow_(const Scalar& temperature, const Scalar& pressure)
+    bool updatePureNarrow_(const PureScalar& temperature, const PureScalar& pressure)
     {
         if constexpr (requires { temperature.derivative(0); temperature.size(); }) {
             constexpr int maxDerivatives = 2;
@@ -428,8 +445,8 @@ private:
     //! computePure_() on an evaluation with numNarrow derivatives, those of
     //! the slots of the full evaluation given.
     template <int numNarrow, class Slots>
-    void updatePureNarrow_(const Scalar& temperature,
-                           const Scalar& pressure,
+    void updatePureNarrow_(const PureScalar& temperature,
+                           const PureScalar& pressure,
                            const Slots& slot,
                            const int numDerivatives)
     {
@@ -446,7 +463,7 @@ private:
         computePure_(narrowTemperature, narrowPressure, EosType_, eosRegionIdx_,
                      Ai, Bi, aCache, translation);
         const auto widen = [&slot, numDerivatives](const Narrow& narrow) {
-            Scalar wide(narrow.value());
+            PureScalar wide(narrow.value());
             for (int k = 0; k < numDerivatives; ++k) {
                 wide.setDerivative(slot[k], narrow.derivative(k));
             }
@@ -526,7 +543,7 @@ private:
         throw std::runtime_error("EOS type not implemented!");
     }
 
-    template <class, class, unsigned>
+    template <class, class, unsigned, class>
     friend class CubicEOSParams;
 };  // class CubicEOSParams
 
