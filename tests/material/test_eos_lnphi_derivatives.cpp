@@ -27,8 +27,10 @@
  *
  * \brief The derivatives of the logarithms of the cubic equation-of-state
  *        fugacity coefficients in the phase mole fractions that the fluid
- *        system gives, from one evaluation of the phase with automatic
- *        derivatives in its own mole fractions [and pressure]:
+ *        system gives, from the code generated from the equation of state
+ *        where the phase is regular, and from one evaluation of the phase
+ *        with automatic derivatives in its own mole fractions [and pressure]
+ *        where a mole fraction is outside [0, 1]:
  *        - the coefficients are those of fugacityCoefficient() to round-off;
  *        - the derivatives are those of automatic differentiation of
  *          fugacityCoefficient() in all variables, to 1e-10, for every
@@ -202,6 +204,51 @@ BOOST_AUTO_TEST_CASE(DerivativesAreThoseOfAutomaticDifferentiation)
     BOOST_TEST_MESSAGE("composition derivatives: largest relative difference to automatic "
                        "differentiation "
                        << largestDifference);
+}
+
+// Mole fractions outside [0, 1], as Newton's iterates may have them: the
+// mixing rule clamps them, and the derivatives are still those of automatic
+// differentiation.
+BOOST_AUTO_TEST_CASE(ClampedCompositionsAreThoseOfAutomaticDifferentiation)
+{
+    const std::vector<State> clamped {
+        {50e5, 300.0, {-0.01, 0.6, 0.41}},
+        {100e5, 350.0, {0.2, 1.05, -0.25}},
+    };
+    Scalar largestDifference = 0.0;
+    for (const auto eos : eosTypes) {
+        FluidSystem::setEosType(eos);
+        for (const auto& state : clamped) {
+            for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                BOOST_TEST_CONTEXT("EoS " << static_cast<int>(eos) << ", p = " << state.pressure
+                                   << ", phase " << phaseIdx) {
+                    std::array<Scalar, numComponents> coefficients;
+                    Derivatives derivatives;
+                    analytic(state, phaseIdx, coefficients, derivatives);
+
+                    auto adFs = fluidState<Eval>(state);
+                    FluidSystem::ParameterCache<Eval> adCache(eosRegionIdx);
+                    adCache.updatePhase(adFs, phaseIdx);
+                    for (int i = 0; i < numComponents; ++i) {
+                        const Eval lnPhi
+                            = log(FluidSystem::fugacityCoefficient(adFs, adCache, phaseIdx, i));
+                        BOOST_CHECK_SMALL(std::log(coefficients[i]) - lnPhi.value(),
+                                          1e-12 * std::max(1.0, std::abs(lnPhi.value())));
+                        for (int j = 0; j < numComponents; ++j) {
+                            const Scalar ad = lnPhi.derivative(j);
+                            const Scalar difference = std::abs(derivatives[i][j] - ad)
+                                / std::max(1.0, std::abs(ad));
+                            largestDifference = std::max(largestDifference, difference);
+                            BOOST_CHECK_SMALL(difference, 1e-10);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    FluidSystem::setEosType(EOSType::PR);
+    BOOST_TEST_MESSAGE("clamped compositions: largest relative difference to automatic "
+                       "differentiation " << largestDifference);
 }
 
 BOOST_AUTO_TEST_CASE(PressureDerivativesAreThoseOfAutomaticDifferentiation)

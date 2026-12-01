@@ -2497,8 +2497,6 @@ protected:
             return std::nullopt;
         }
 
-        // The pure-component parameters of the fluid system's derivatives, kept
-        // over the iterations at the constant pressure and temperature.
         using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
         ParamCache param_cache(eosRegionIdx);
         // The fugacity rows are scaled as in assembleNewton_().
@@ -2514,7 +2512,7 @@ protected:
             set_compositions();
             for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
                                             static_cast<unsigned>(gasPhaseIdx)}) {
-                param_cache.updatePure(fluid_state, phaseIdx);
+                param_cache.updatePhase(fluid_state, phaseIdx);
                 Vector coefficients;
                 FluidSystem::fugacityCoefficientsAndDerivatives(
                     fluid_state, param_cache, phaseIdx, coefficients,
@@ -3266,11 +3264,7 @@ protected:
                                         static_cast<unsigned>(gasPhaseIdx)}) {
             const bool liquid = phaseIdx == static_cast<unsigned>(oilPhaseIdx);
             ComponentMatrix* jacobian = liquid ? liquid_jacobian : vapour_jacobian;
-            // The fluid system reads the pure-component parameters on values
-            // for the composition derivatives.
-            if (jacobian) {
-                param_cache.updatePure(fluid_state_scalar, phaseIdx);
-            }
+            param_cache.updatePhase(fluid_state_scalar, phaseIdx);
             std::array<Scalar, numComponents> coefficients;
             std::array<std::array<Scalar, numComponents>, numComponents> derivatives;
             std::array<Scalar, numComponents> pressure_derivatives;
