@@ -33,6 +33,7 @@
 #include <opm/input/eclipse/Schedule/Schedule.hpp>
 
 #include <opm/material/Constants.hpp>
+#include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
 #include <opm/material/fluidsystems/blackoilpvt/WaterPvtMultiplexer.hpp>
 #include <opm/material/fluidsystems/BaseFluidSystem.hpp>
@@ -47,6 +48,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -686,20 +688,26 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
 
         /*!
          * \brief The fugacity coefficients of all components of an oil or gas
-         *        phase on values, as fugacityCoefficient() gives them, and the
+         *        phase on values, as fugacityCoefficients() gives them, and the
          *        derivatives of their logarithms in the mole fractions of the
-         *        phase [and in its pressure], see
-         *        CubicEOS::computeFugacityCoefficientsAndDerivatives().
+         *        phase [and in its pressure].
          *
-         * The translation factor \f$\exp(-s_i B_i)\f$ does not depend on the
-         * composition; it adds \f$-s_i B_i / p\f$ to the pressure derivative,
-         * as \f$B_i\f$ is proportional to the pressure, also for a
-         * coefficient at its limits.
+         * The derivatives are those of automatic differentiation of
+         * fugacityCoefficients(), the equation of state as it is written, in
+         * one evaluation of the phase whose variables are its own mole
+         * fractions [and its pressure]: a phase depends on nothing else. The
+         * pure-component parameters depend on temperature and pressure only;
+         * without the pressure derivative they are plain numbers, taken from
+         * \p paramCache where it holds them for the phase's temperature and
+         * pressure (PTFlashParameterCache::updatePure()). Nothing else of \p
+         * paramCache is read.
          *
          * \param lnPhiDerivatives Receives \f$\partial \ln\phi_i / \partial x_j\f$
          *                         at [i][j], unless it is null.
          * \param lnPhiPressureDerivatives Receives \f$\partial \ln\phi_i / \partial p\f$
          *                                 at i, unless it is null.
+         *
+         * \throws NumericalProblem where fugacityCoefficients() does.
          */
         template <class FluidState, class Coefficients, class Derivatives, class ParamCacheEval>
         static void fugacityCoefficientsAndDerivatives(const FluidState& fluidState,
@@ -713,21 +721,21 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
                    || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
 
-            CubicEOS::computeFugacityCoefficientsAndDerivatives(
-                fluidState, paramCache, phaseIdx, fugCoeffs, lnPhiDerivatives,
-                lnPhiPressureDerivatives);
-            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-                // Without a shift the factor is exp(-0) = 1.
-                const Scalar shift = volumeShift(compIdx, paramCache.eosRegionIndex());
-                if (shift == 0.0) {
-                    continue;
-                }
-                const auto translation = exp(-shift * paramCache.Bi(phaseIdx, compIdx));
-                fugCoeffs[compIdx] = fugCoeffs[compIdx] * translation;
-                if (lnPhiPressureDerivatives != nullptr) {
-                    (*lnPhiPressureDerivatives)[compIdx]
-                        -= shift * paramCache.Bi(phaseIdx, compIdx) / fluidState.pressure(phaseIdx);
-                }
+            if (lnPhiDerivatives != nullptr && lnPhiPressureDerivatives != nullptr) {
+                lnPhiDerivatives_<true, true>(fluidState, paramCache, phaseIdx, fugCoeffs,
+                                              lnPhiDerivatives, lnPhiPressureDerivatives);
+            }
+            else if (lnPhiDerivatives != nullptr) {
+                lnPhiDerivatives_<true, false>(fluidState, paramCache, phaseIdx, fugCoeffs,
+                                               lnPhiDerivatives, lnPhiPressureDerivatives);
+            }
+            else if (lnPhiPressureDerivatives != nullptr) {
+                lnPhiDerivatives_<false, true>(fluidState, paramCache, phaseIdx, fugCoeffs,
+                                               lnPhiDerivatives, lnPhiPressureDerivatives);
+            }
+            else {
+                lnPhiDerivatives_<false, false>(fluidState, paramCache, phaseIdx, fugCoeffs,
+                                                lnPhiDerivatives, lnPhiPressureDerivatives);
             }
         }
 
@@ -869,6 +877,92 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         {
             checkEosRegion_(eosRegionIdx);
             return eos_regions_[eosRegionIdx].interaction_coefficients;
+        }
+
+        //! One phase at its temperature, pressure and composition, as the
+        //! parameter cache and the equation of state read it.
+        template <class Value>
+        struct PhaseState_
+        {
+            using ValueType = Value;
+
+            Value temperature_;
+            Value pressure_;
+            std::array<Value, numComponents> moleFractions_;
+
+            const Value& temperature(unsigned) const
+            { return temperature_; }
+
+            const Value& pressure(unsigned) const
+            { return pressure_; }
+
+            const Value& moleFraction(unsigned, unsigned compIdx) const
+            { return moleFractions_[compIdx]; }
+
+            Value averageMolarMass(unsigned) const
+            {
+                Value mass = 0.0;
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    mass += moleFractions_[compIdx] * molarMass(compIdx);
+                }
+                return mass;
+            }
+        };
+
+        //! fugacityCoefficientsAndDerivatives() with the derivatives asked for.
+        template <bool withComposition, bool withPressure, class FluidState, class ParamCache,
+                  class Coefficients, class Derivatives>
+        static void lnPhiDerivatives_(const FluidState& fluidState,
+                                      const ParamCache& paramCache,
+                                      const unsigned phaseIdx,
+                                      Coefficients& fugCoeffs,
+                                      Derivatives* lnPhiDerivatives,
+                                      Coefficients* lnPhiPressureDerivatives)
+        {
+            constexpr int pressureVar = withComposition ? numComponents : 0;
+            constexpr int numVars = pressureVar + (withPressure ? 1 : 0);
+            using Eval = std::conditional_t<numVars == 0, Scalar, DenseAd::Evaluation<Scalar, numVars>>;
+            using PureEval = std::conditional_t<withPressure, Eval, Scalar>;
+
+            PhaseState_<Eval> state;
+            state.temperature_ = Eval(scalarValue(fluidState.temperature(phaseIdx)));
+            state.pressure_ = Eval(scalarValue(fluidState.pressure(phaseIdx)));
+            if constexpr (withPressure) {
+                state.pressure_.setDerivative(pressureVar, 1.0);
+            }
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                state.moleFractions_[compIdx]
+                    = Eval(scalarValue(fluidState.moleFraction(phaseIdx, compIdx)));
+                if constexpr (withComposition) {
+                    state.moleFractions_[compIdx].setDerivative(compIdx, 1.0);
+                }
+            }
+
+            ParameterCache<Eval, PureEval> cache(paramCache.eosRegionIndex());
+            if constexpr (requires { cache.takePure(paramCache, state, phaseIdx); }) {
+                cache.takePure(paramCache, state, phaseIdx);
+            }
+            cache.updatePhase(state, phaseIdx);
+            std::array<Eval, numComponents> coefficients;
+            fugacityCoefficients(state, cache, phaseIdx, coefficients);
+
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                fugCoeffs[compIdx] = scalarValue(coefficients[compIdx]);
+                if constexpr (numVars > 0) {
+                    // d ln(phi) = d phi / phi, as automatic differentiation of log() has it
+                    const Scalar inverse = 1.0 / coefficients[compIdx].value();
+                    if constexpr (withComposition) {
+                        for (unsigned compJIdx = 0; compJIdx < numComponents; ++compJIdx) {
+                            (*lnPhiDerivatives)[compIdx][compJIdx]
+                                = inverse * coefficients[compIdx].derivative(compJIdx);
+                        }
+                    }
+                    if constexpr (withPressure) {
+                        (*lnPhiPressureDerivatives)[compIdx]
+                            = inverse * coefficients[compIdx].derivative(pressureVar);
+                    }
+                }
+            }
         }
 
         // The component properties and equation of state of a reservoir EOS region.

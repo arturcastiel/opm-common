@@ -2398,10 +2398,11 @@ protected:
      *   + \frac{1}{L}\left(\frac{\delta_{ij}}{x_i} - 1 + \Phi^{L}_{ij}\right), \qquad
      *   \Phi_{ij} = n \frac{\partial \ln\phi_i}{\partial n_j}, \f]
      *
-     * from the analytic composition derivatives of the fluid system
+     * from the composition derivatives of the fluid system
      * (Michelsen 1982; Michelsen and Mollerup 2007): one unknown per present
      * component instead of \f$2 N_c + 1\f$, a symmetric Hessian that is
-     * positive definite at a stable split, and no automatic differentiation.
+     * positive definite at a stable split, and each phase evaluated with the
+     * derivatives of its own composition only.
      * Where the Hessian is not positive definite, a multiple of its
      * ideal-mixture diagonal is added (solveModifiedCholesky_()); in the
      * limit the step becomes a scaled substitution step.
@@ -2411,7 +2412,7 @@ protected:
      * residual, so that both stop at the same accuracy. The converged
      * iterate then takes the step computed there, without a further
      * evaluation. That Newton's Jacobian at the answer is returned for the
-     * derivative pass, assembled on values from the analytic derivatives
+     * derivative pass, assembled on values from the same derivatives
      * (analyticCompositionJacobian_()), as the composition Newton returns it.
      *
      * Mole numbers keep both phases present: a split whose answer is a
@@ -2496,6 +2497,8 @@ protected:
             return std::nullopt;
         }
 
+        // The pure-component parameters of the fluid system's derivatives, kept
+        // over the iterations at the constant pressure and temperature.
         using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
         ParamCache param_cache(eosRegionIdx);
         // The fugacity rows are scaled as in assembleNewton_().
@@ -2511,7 +2514,7 @@ protected:
             set_compositions();
             for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
                                             static_cast<unsigned>(gasPhaseIdx)}) {
-                param_cache.updatePhase(fluid_state, phaseIdx);
+                param_cache.updatePure(fluid_state, phaseIdx);
                 Vector coefficients;
                 FluidSystem::fugacityCoefficientsAndDerivatives(
                     fluid_state, param_cache, phaseIdx, coefficients,
@@ -2652,7 +2655,7 @@ protected:
         L = liquid_fraction;
         fluid_state.setLvalue(L);
         // The Jacobian of the Newton in (x, y, L) at the answer, for the
-        // derivative pass: on values, from the same analytic derivatives.
+        // derivative pass: on values, from the same derivatives.
         return NewtonJacobian{analyticCompositionJacobian_(fluid_state, eosRegionIdx),
                               jacobianState_(fluid_state)};
     }
@@ -3121,10 +3124,10 @@ protected:
     }
 
     /*!
-     * \brief compositionJacobian_() on values, from the analytic composition
-     *        derivatives of the fugacity coefficients of the fluid system:
+     * \brief compositionJacobian_() on values, from the composition
+     *        derivatives of the fugacity coefficients the fluid system gives:
      *        the fugacity rows of analyticFugacityJacobians_(), which agree
-     *        with automatic differentiation to round-off.
+     *        with those of compositionJacobian_() to round-off.
      *
      * \p fugacity_coefficients, unless null, receives the fugacity
      * coefficients of both phases.
@@ -3220,7 +3223,8 @@ protected:
     using FugacityStateColumns = Dune::FieldMatrix<Scalar, numComponents, numStateColumns>;
 
     //! Whether the fluid system gives the fugacity coefficients of a phase
-    //! with the composition derivatives of their logarithms on values.
+    //! with the composition derivatives of their logarithms on values, see
+    //! GenericOilGasWaterFluidSystem::fugacityCoefficientsAndDerivatives().
     static constexpr bool hasAnalyticFugacityDerivatives_
         = requires(const CompositionalFluidState<Scalar, FluidSystem>& fluid_state,
                    const typename FluidSystem::template ParameterCache<Scalar>& param_cache,
@@ -3232,8 +3236,8 @@ protected:
 
     /*!
      * \brief The fugacity rows of fugacityDerivatives_() on values, from the
-     *        analytic derivatives of the fugacity coefficients of the fluid
-     *        system: the composition blocks
+     *        derivatives of the fugacity coefficients the fluid system gives
+     *        (fugacityCoefficientsAndDerivatives()): the composition blocks
      *        \f$A^L = \partial (f^L / p_o) / \partial \mathbf x\f$ and
      *        \f$A^V = \partial (f^V / p_o) / \partial \mathbf y\f$, with
      *        \f$\partial (f_i / p_o) / \partial w_j = (p_\alpha / p_o)\, \phi_i
@@ -3262,7 +3266,11 @@ protected:
                                         static_cast<unsigned>(gasPhaseIdx)}) {
             const bool liquid = phaseIdx == static_cast<unsigned>(oilPhaseIdx);
             ComponentMatrix* jacobian = liquid ? liquid_jacobian : vapour_jacobian;
-            param_cache.updatePhase(fluid_state_scalar, phaseIdx);
+            // The fluid system reads the pure-component parameters on values
+            // for the composition derivatives.
+            if (jacobian) {
+                param_cache.updatePure(fluid_state_scalar, phaseIdx);
+            }
             std::array<Scalar, numComponents> coefficients;
             std::array<std::array<Scalar, numComponents>, numComponents> derivatives;
             std::array<Scalar, numComponents> pressure_derivatives;
