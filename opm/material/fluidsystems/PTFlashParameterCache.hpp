@@ -31,6 +31,7 @@
 #define OPM_PTFlash_PARAMETER_CACHE_HPP
 
 #include <opm/common/Exceptions.hpp>
+#include <opm/material/constraintsolvers/FlashStatistics.hpp>
 
 #include <opm/material/common/Valgrind.hpp>
 #include <opm/material/fluidsystems/ParameterCacheBase.hpp>
@@ -136,6 +137,7 @@ public:
         if (waterEnabled && phaseIdx == static_cast<unsigned int>(waterPhaseIdx)) {
             return;
         }
+        OPM_FLASH_COUNT(eosUpdates);
 
         assert ((phaseIdx == static_cast<unsigned int>(oilPhaseIdx)) ||
                 (phaseIdx == static_cast<unsigned int>(gasPhaseIdx)));
@@ -170,7 +172,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.A();
         case gasPhaseIdx: return gasPhaseParams_.A();
         default:
-            throw std::logic_error("The A parameter is only defined for "
+            throwNotOilOrGas_("The A parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -182,7 +184,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.B();
         case gasPhaseIdx: return gasPhaseParams_.B();
         default:
-            throw std::logic_error("The B parameter is only defined for "
+            throwNotOilOrGas_("The B parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -194,7 +196,23 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.Bi(compIdx);
         case gasPhaseIdx: return gasPhaseParams_.Bi(compIdx);
         default:
-            throw std::logic_error("The Bi parameter is only defined for "
+            throwNotOilOrGas_("The Bi parameter is only defined for "
+                                   "oil and gas phases");
+        };
+    }
+
+    /*!
+     * \brief The volume-translation factor \f$\exp(-s_i B_i)\f$ of a
+     *        component's fugacity coefficient in a phase.
+     */
+    Scalar volumeTranslationFactor(unsigned phaseIdx, unsigned compIdx) const
+    {
+        switch (phaseIdx)
+        {
+        case oilPhaseIdx: return oilPhaseParams_.volumeTranslationFactor(compIdx);
+        case gasPhaseIdx: return gasPhaseParams_.volumeTranslationFactor(compIdx);
+        default:
+            throwNotOilOrGas_("The volume translation factor is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -206,7 +224,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.m1();
         case gasPhaseIdx: return gasPhaseParams_.m1();
         default:
-            throw std::logic_error("The m1 parameter is only defined for "
+            throwNotOilOrGas_("The m1 parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -218,7 +236,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.m2();
         case gasPhaseIdx: return gasPhaseParams_.m2();
         default:
-            throw std::logic_error("The m2 parameter is only defined for "
+            throwNotOilOrGas_("The m2 parameter is only defined for "
                                    "oil and gas phases");
         };
     }
@@ -237,7 +255,7 @@ public:
         case oilPhaseIdx: return oilPhaseParams_.aCache(compIdx, compJIdx);
         case gasPhaseIdx: return gasPhaseParams_.aCache(compIdx, compJIdx);
         default:
-            throw std::logic_error("The aCache parameter is only defined for "
+            throwNotOilOrGas_("The aCache parameter is only defined for "
                                    "oil and gas phase");
         };
     }
@@ -340,6 +358,14 @@ public:
     }
 
 protected:
+    // The accessors above are called for every component and phase update;
+    // their throw is kept out of line so that they inline into the caller.
+    [[noreturn, gnu::noinline, gnu::cold]]
+    static void throwNotOilOrGas_(const char* message)
+    {
+        throw std::logic_error(message);
+    }
+
     /*!
      * \brief Update all parameters of a phase which only depend on
      *        temperature and/or pressure.
@@ -352,10 +378,21 @@ protected:
         Scalar T = decay<Scalar>(fluidState.temperature(phaseIdx));
         Scalar p = decay<Scalar>(fluidState.pressure(phaseIdx));
 
+        // Kept when current; otherwise the other phase may hold them already.
         switch (phaseIdx)
         {
-        case oilPhaseIdx: oilPhaseParams_.updatePure(T, p); break;
-        case gasPhaseIdx: gasPhaseParams_.updatePure(T, p); break;
+        case oilPhaseIdx:
+            if (!oilPhaseParams_.pureIsCurrent(T, p)
+                && !oilPhaseParams_.takePure(gasPhaseParams_, T, p)) {
+                oilPhaseParams_.updatePure(T, p);
+            }
+            break;
+        case gasPhaseIdx:
+            if (!gasPhaseParams_.pureIsCurrent(T, p)
+                && !gasPhaseParams_.takePure(oilPhaseParams_, T, p)) {
+                gasPhaseParams_.updatePure(T, p);
+            }
+            break;
         }
     }
 
@@ -431,10 +468,23 @@ protected:
         const Scalar p = decay<Scalar>(fluidState.pressure(phaseIdx));
         const Scalar RT_p = Constants<Scalar>::R * T / p;
 
-        for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
-            const Scalar b = decay<Scalar>(Bi(phaseIdx, compIdx)) * RT_p;
-            shift += decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx))
-                   * FluidSystem::volumeShift(compIdx, eosRegionIdx_) * b;
+        // The coefficients the phase's parameters read with its pure parameters.
+        const auto computeShift = [&](const auto& params) {
+            for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
+                const auto componentShift = params.volumeShift(compIdx);
+                // A component without a shift adds nothing.
+                if (componentShift == 0) {
+                    continue;
+                }
+                const Scalar b = decay<Scalar>(params.Bi(compIdx)) * RT_p;
+                shift += decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx))
+                       * componentShift * b;
+            }
+        };
+        if (phaseIdx == oilPhaseIdx) {
+            computeShift(oilPhaseParams_);
+        } else {
+            computeShift(gasPhaseParams_);
         }
         return shift;
     }
