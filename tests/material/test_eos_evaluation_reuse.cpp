@@ -607,7 +607,14 @@ BOOST_AUTO_TEST_CASE(StabilityTestOnOneCacheEqualsOwnCaches)
                                                     &cache);
                 BOOST_CHECK_EQUAL(stable_own, stable_shared);
                 for (int c = 0; c < numComponents; ++c) {
-                    BOOST_CHECK(sameBits(K_own[c], K_shared[c]));
+                    // With the cubics solved from the roots a cache took last,
+                    // which a shared cache holds from other trials, the ratios
+                    // agree to round-off; with the closed form, to the bit.
+                    if constexpr (OPM_CUBIC_ROOT_FROM_LAST_ROOT) {
+                        BOOST_CHECK_SMALL((K_own[c] - K_shared[c]) / K_own[c], 1e-8);
+                    } else {
+                        BOOST_CHECK(sameBits(K_own[c], K_shared[c]));
+                    }
                 }
             }
         }
