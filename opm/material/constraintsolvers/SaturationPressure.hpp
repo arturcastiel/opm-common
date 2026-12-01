@@ -362,6 +362,25 @@ private:
         return std::isnormal(value) && !std::signbit(value);
     }
 
+    // The fugacity coefficients of all components of a phase, those of
+    // FluidSystem::fugacityCoefficient() for each component, with the terms
+    // the components share evaluated once where the fluid system can.
+    static CompVec fugacityCoefficients_(const CompositionalFluidState<Scalar, FluidSystem>& fs,
+                                         const ParameterCache& cache,
+                                         const unsigned phaseIdx)
+    {
+        CompVec phi;
+        if constexpr (requires { FluidSystem::fugacityCoefficients(fs, cache, phaseIdx, phi); }) {
+            FluidSystem::fugacityCoefficients(fs, cache, phaseIdx, phi);
+        }
+        else {
+            for (int c = 0; c < numComponents; ++c) {
+                phi[c] = FluidSystem::fugacityCoefficient(fs, cache, phaseIdx, c);
+            }
+        }
+        return phi;
+    }
+
     // Limit a logarithmic step to a factor-of-two change.
     static constexpr Scalar limitLogStep_(const Scalar step)
     {
@@ -522,10 +541,10 @@ private:
         // through the same phase index in a second state.
         ParameterCache knownCache(eosRegionIdx);
         knownCache.updatePhase(fs, knownPhaseIdx);
+        const CompVec phiZ = fugacityCoefficients_(fs, knownCache, knownPhaseIdx);
         CompVec lnPhiZ;
         for (int c = 0; c < numComponents; ++c) {
-            lnPhiZ[c] = std::log(
-                FluidSystem::fugacityCoefficient(fs, knownCache, knownPhaseIdx, c));
+            lnPhiZ[c] = std::log(phiZ[c]);
             if (!std::isfinite(lnPhiZ[c])) {
                 return Stability::Indeterminate;
             }
@@ -558,6 +577,7 @@ private:
             const int unchanged = iter == 0
                 ? ParameterCache::None : ParameterCache::Temperature | ParameterCache::Pressure;
             trialCache.updatePhase(trial, knownPhaseIdx, unchanged);
+            const CompVec phiY = fugacityCoefficients_(trial, trialCache, knownPhaseIdx);
 
             Scalar change = 0.0;
             Scalar sumNew = 0.0;
@@ -567,8 +587,7 @@ private:
                     Y[c] = 0.0;
                     continue;
                 }
-                const Scalar lnPhiY =
-                    std::log(FluidSystem::fugacityCoefficient(trial, trialCache, knownPhaseIdx, c));
+                const Scalar lnPhiY = std::log(phiY[c]);
                 const Scalar Ynew = std::exp(std::log(z[c]) + lnPhiZ[c] - lnPhiY);
                 if (!positiveFinite_(Ynew) || !positiveFinite_(Y[c])) {
                     return Stability::Indeterminate;
@@ -655,6 +674,7 @@ private:
         using Matrix = Dune::FieldMatrix<Scalar, numComponents, numComponents>;
         ParameterCache cache(eosRegionIdx);
         cache.updatePhase(fs, knownPhase);
+        const CompVec phiKnown = fugacityCoefficients_(fs, cache, knownPhase);
         CompVec target{};
         Vector u(0.0);
         for (int c = 0; c < numComponents; ++c) {
@@ -662,8 +682,7 @@ private:
                 if (!positiveFinite_(Y[c])) {
                     return false;
                 }
-                target[c] = std::log(z[c])
-                    + std::log(FluidSystem::fugacityCoefficient(fs, cache, knownPhase, c));
+                target[c] = std::log(z[c]) + std::log(phiKnown[c]);
                 u[c] = std::log(Y[c]);
             }
         }
@@ -690,10 +709,10 @@ private:
                 ? ParameterCache::Temperature | ParameterCache::Pressure : ParameterCache::None;
             cache.updatePhase(trial, trialPhase, unchanged);
             trialCacheInitialized = true;
+            const CompVec phiTrial = fugacityCoefficients_(trial, cache, trialPhase);
             for (int c = 0; c < numComponents; ++c) {
                 r[c] = z[c] > 0.0
-                    ? v[c] + std::log(FluidSystem::fugacityCoefficient(trial, cache, trialPhase, c))
-                        - target[c]
+                    ? v[c] + std::log(phiTrial[c]) - target[c]
                     : v[c];
                 if (!std::isfinite(r[c])) {
                     return false;
@@ -853,12 +872,12 @@ private:
             ParameterCache cache(eosRegionIdx);
             cache.updatePhase(fs, oilPhaseIdx);
             cache.updatePhase(fs, gasPhaseIdx);
+            const CompVec phiOil = fugacityCoefficients_(fs, cache, oilPhaseIdx);
+            const CompVec phiGas = fugacityCoefficients_(fs, cache, gasPhaseIdx);
             Scalar gibbsDifference = 0.0;
             for (int c = 0; c < numComponents; ++c) {
                 if (z[c] > 0.0) {
-                    gibbsDifference += z[c] * std::log(
-                        FluidSystem::fugacityCoefficient(fs, cache, oilPhaseIdx, c)
-                        / FluidSystem::fugacityCoefficient(fs, cache, gasPhaseIdx, c));
+                    gibbsDifference += z[c] * std::log(phiOil[c] / phiGas[c]);
                 }
             }
             if (!std::isfinite(gibbsDifference)) {
@@ -939,12 +958,12 @@ private:
                 || std::min(vmL, vmV) <= 2.0 * clampedMolarVolume_) {
                 return false;
             }
+            const CompVec phiKnown = fugacityCoefficients_(fs, cache, knownPhase);
+            const CompVec phiTrial = fugacityCoefficients_(fs, cache, trialPhase);
             for (int c = 0; c < numComponents; ++c) {
                 if (z[c] > 0.0) {
-                    const Scalar a = z[c] * FluidSystem::fugacityCoefficient(
-                        fs, cache, knownPhase, c);
-                    const Scalar b = Y[c] * FluidSystem::fugacityCoefficient(
-                        fs, cache, trialPhase, c);
+                    const Scalar a = z[c] * phiKnown[c];
+                    const Scalar b = Y[c] * phiTrial[c];
                     if (!positiveFinite_(a) || !positiveFinite_(b)
                         || std::abs(std::log(a / b)) > stabilityTolerance_) {
                         return false;
@@ -1365,23 +1384,20 @@ private:
                 // The known phase is fixed throughout the substitution at this pressure.
                 if (inner == 0) {
                     paramCache.updatePhase(fs, knownPhaseIdx);
-                    for (int c = 0; c < numComponents; ++c) {
-                        phiKnown[c] = FluidSystem::fugacityCoefficient(
-                            fs, paramCache, knownPhaseIdx, c);
-                    }
+                    phiKnown = fugacityCoefficients_(fs, paramCache, knownPhaseIdx);
                 }
                 const int unchanged = inner == 0
                     ? ParameterCache::None : ParameterCache::Temperature | ParameterCache::Pressure;
                 paramCache.updatePhase(fs, incipientPhaseIdx, unchanged);
+                const CompVec phiIncipient = fugacityCoefficients_(fs, paramCache,
+                                                                   incipientPhaseIdx);
 
                 Scalar change = 0.0;
                 trivial = true;
                 CompVec d;
                 for (int c = 0; c < numComponents; ++c) {
-                    const Scalar phiIncipient = FluidSystem::fugacityCoefficient(
-                        fs, paramCache, incipientPhaseIdx, c);
-                    const Scalar newK = bubble ? phiKnown[c] / phiIncipient
-                                              : phiIncipient / phiKnown[c];
+                    const Scalar newK = bubble ? phiKnown[c] / phiIncipient[c]
+                                              : phiIncipient[c] / phiKnown[c];
                     if (!positiveFinite_(newK)) {
                         return Outcome::GaveUp;
                     }
@@ -1423,12 +1439,12 @@ private:
                                            candidate[c] / candidateSum);
                     }
                     paramCache.updatePhase(fs, incipientPhaseIdx);
+                    const CompVec phiIncipient = fugacityCoefficients_(fs, paramCache,
+                                                                       incipientPhaseIdx);
                     trivial = true;
                     for (int c = 0; c < numComponents; ++c) {
-                        const Scalar phiIncipient = FluidSystem::fugacityCoefficient(
-                            fs, paramCache, incipientPhaseIdx, c);
-                        const Scalar newK = bubble ? phiKnown[c] / phiIncipient
-                                                  : phiIncipient / phiKnown[c];
+                        const Scalar newK = bubble ? phiKnown[c] / phiIncipient[c]
+                                                  : phiIncipient[c] / phiKnown[c];
                         if (!positiveFinite_(newK)) {
                             return Outcome::GaveUp;
                         }
