@@ -115,9 +115,13 @@ class PTFlash
     static constexpr int stabilityNewtonStart = 3;
     static constexpr Scalar maxStabilityNewtonStep = 1.0;
     // Where the Hessian of tm is not positive definite, a step on the Hessian
-    // shifted by the identity times these and powers of ten between them.
+    // shifted by the identity times these and powers of ten between them,
+    // taken only by a trial at least this far from the feed in
+    // trivialSolutionMeasure_(): next to a critical point a trial ends next
+    // to the feed, and its mole-number sum there decides the test.
     static constexpr Scalar firstStabilityNewtonShift = 1e-2;
     static constexpr Scalar maxStabilityNewtonShift = 1.0;
+    static constexpr Scalar minShiftedStepDistance = 1e-2;
     // Substitution steps a cold start takes on the split before the
     // stability test, see flashFirst_(): without a phase below the tangent
     // plane of the feed, and in all.
@@ -1485,13 +1489,14 @@ protected:
      *
      * From the stabilityNewtonStart-th evaluation on, each evaluated point
      * takes a second-order step on \f$tm\f$ instead, see
-     * stabilityNewtonStep_(), kept on the same terms as an extrapolation. A
-     * rejected one is halved once; rejected again, the trial goes on by
-     * substitution with extrapolation until an extrapolation lowers \f$tm\f$,
-     * which re-arms the second-order steps. Next to where a stationary point
-     * appears or vanishes (the slow-trial curves of a P-T map) the Hessian
-     * is close to singular and substitution crawls: a second-order step on a
-     * shifted Hessian crosses that region in a few steps. The trivial-solution
+     * stabilityNewtonStep_(), kept on the same terms as an extrapolation.
+     * After a rejected one the trial goes on by substitution with
+     * extrapolation until an extrapolation lowers \f$tm\f$, which re-arms the
+     * second-order steps. Next to where a stationary point appears or
+     * vanishes (the slow-trial curves of a P-T map) the Hessian is close to
+     * singular or indefinite and substitution crawls: away from the feed, a
+     * second-order step on a shifted Hessian crosses that region in a few
+     * steps. The trivial-solution
      * test applies to the point the trial would evaluate next.
      *
      * \param fluid_state The mixture at the pressure and temperature of the flash.
@@ -1626,11 +1631,6 @@ protected:
         // substitution.
         bool newton_step = false;
         bool newton_rejected = false;
-        // The point the last second-order step started from, the factors of
-        // half of that step, and whether it was halved already.
-        ComponentVector newton_from_K = K;
-        std::array<Scalar, numComponents> half_growth{};
-        bool newton_halved = false;
 
         // Grow the trial phase out of the mixture and find a stationary point
         // of the tangent-plane-distance function.
@@ -1705,17 +1705,6 @@ protected:
             if (extrapolated) {
                 extrapolated = false;
                 if (!(tm < tm_before) || !std::isfinite(Opm::getValue(tm))) {
-                    if (newton_step && !newton_halved) {
-                        // Half the second-order step, once, before giving it up.
-                        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                            K[compIdx] = is_vapour_trial ? newton_from_K[compIdx] * half_growth[compIdx]
-                                                         : newton_from_K[compIdx] / half_growth[compIdx];
-                        }
-                        newton_halved = true;
-                        extrapolated = true;
-                        continue;
-                    }
-                    newton_halved = false;
                     // Continue from the plain step instead, and by
                     // substitution after a rejected second-order step.
                     K = plain_K;
@@ -1729,7 +1718,6 @@ protected:
                     continue;
                 }
                 overshot = false;
-                newton_halved = false;
                 // Progress by an extrapolation re-arms second-order steps: the
                 // trial has left the region where one was rejected.
                 if (!newton_step) {
@@ -1787,16 +1775,15 @@ protected:
                     && stabilityNewtonStep_(trial_param_cache, trial_phase_idx,
                                             Opm::getValue(trial_state.pressure(trial_phase_idx)),
                                             Opm::getValue(trial_state.temperature(trial_phase_idx)),
-                                            composition, gradient, growth)) {
+                                            composition, gradient, growth,
+                                            trivialSolutionMeasure_(evaluated_K)
+                                                >= minShiftedStepDistance)) {
                     plain_K = K;
                     tm_before = tm;
                     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                         K[compIdx] = is_vapour_trial ? evaluated_K[compIdx] * growth[compIdx]
                                                      : evaluated_K[compIdx] / growth[compIdx];
-                        const Scalar half_root = 0.5 * (1. + std::sqrt(growth[compIdx]));
-                        half_growth[compIdx] = half_root * half_root;
                     }
-                    newton_from_K = evaluated_K;
                     newton_step = true;
                 }
             }
@@ -2080,8 +2067,8 @@ protected:
      * Mollerup, Thermodynamic Models, 2nd ed. (2007), ch. 10). The step
      * solves \f$H\,\Delta\alpha = -\sqrt{W}\,g\f$ and is shortened to change no
      * \f$\ln W_i\f$ by more than maxStabilityNewtonStep. Where \f$H\f$ is not
-     * positive definite, \f$H + \mu I\f$ with the smallest \f$\mu\f$ of
-     * firstStabilityNewtonShift times a power of ten up to
+     * positive definite and \p may_shift, \f$H + \mu I\f$ with the smallest
+     * \f$\mu\f$ of firstStabilityNewtonShift times a power of ten up to
      * maxStabilityNewtonShift that is gives the step, a descent direction of
      * \f$tm\f$.
      *
@@ -2090,8 +2077,10 @@ protected:
      * \param w The normalised trial composition, zero for an absent component.
      * \param g The gradient \f$g_i\f$, zero for an absent component.
      * \param[out] growth The factors \f$W_i^{new} / W_i\f$.
-     * \return false where no shift makes \f$H\f$ positive definite or the
-     *         cubic is degenerate; the trial then continues by substitution
+     * \param may_shift Whether a shifted Hessian may give the step.
+     * \return false where no shift (allowed) makes \f$H\f$ positive definite
+     *         or the cubic is degenerate; the trial then continues by
+     *         substitution
      */
     template <class ParamCache>
     static bool stabilityNewtonStep_(const ParamCache& cache,
@@ -2100,7 +2089,8 @@ protected:
                                      const Scalar temperature,
                                      const std::array<Scalar, numComponents>& w,
                                      const std::array<Scalar, numComponents>& g,
-                                     std::array<Scalar, numComponents>& growth)
+                                     std::array<Scalar, numComponents>& growth,
+                                     const bool may_shift)
     {
         constexpr int n = numComponents;
         Dune::FieldMatrix<Scalar, n, n> H;
@@ -2126,7 +2116,7 @@ protected:
             }
             if (!(diagonal > 1e-12)) {
                 shift = shift == 0. ? firstStabilityNewtonShift : 10. * shift;
-                if (shift > maxStabilityNewtonShift) {
+                if (!may_shift || shift > maxStabilityNewtonShift) {
                     return false;
                 }
                 H = derivatives;
