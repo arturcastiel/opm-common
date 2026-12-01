@@ -228,9 +228,11 @@ public:
      * feed; a trial that collapsed onto the feed starts from the incoming
      * ratios, as without a memory. Between Newton iterations a cell moves
      * little, and its trial phase converges again in a few steps; it starts
-     * with second-order steps (see checkStability_()). The trials still
-     * decide, so the test's answer is that of a test from the incoming
-     * ratios wherever both reach the same stationary points.
+     * with second-order steps (see checkStability_()). A warm trial that
+     * collapses onto the feed has lost its stationary point and is grown
+     * again from the incoming ratios. The trials still decide, so the test's
+     * answer is that of a test from the incoming ratios wherever both reach
+     * the same stationary points.
      *
      * \param last The memory of the cell's last flash, or nullptr.
      * \param[out] next The memory of this flash.
@@ -1553,7 +1555,8 @@ protected:
      *        the trials then do not evaluate again.
      * \param warm If given, a trial that reached a stationary point away from
      *        the feed there starts from its ratios there instead of \p K, with
-     *        second-order steps from its first evaluation.
+     *        second-order steps from its first evaluation; where it collapses
+     *        onto the feed, it is grown again from \p K.
      * \param[out] ended If given, how the trials ended.
      */
     template <class FlashFluidState, class ComponentVector>
@@ -1609,6 +1612,16 @@ protected:
                         stage_cache,
                         &feed,
                         vapour_newton_start);
+        // A trial started at its stationary point of the cell's last test that
+        // collapses onto the feed has lost that point; grown again from the
+        // incoming ratios, as without the memory, it decides.
+        if (vapour_trial_is_trivial && vapour_newton_start == warmStabilityNewtonStart) {
+            vapour_trial_k = K;
+            checkStability_(fluid_state, vapour_trial_is_trivial, vapour_trial_k,
+                            vapour_trial_composition, vapour_trial_sum, z,
+                            /*is_vapour_trial=*/true, static_cast<int>(oilPhaseIdx), eosRegionIdx,
+                            verbosity, feed_on_root(oilPhaseIdx), stage_cache, &feed);
+        }
         const bool vapour_trial_finds_no_instability
             = (vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial;
 
@@ -1630,6 +1643,13 @@ protected:
                         stage_cache,
                         &feed,
                         liquid_newton_start);
+        if (liquid_trial_is_trivial && liquid_newton_start == warmStabilityNewtonStart) {
+            liquid_trial_k = K;
+            checkStability_(fluid_state, liquid_trial_is_trivial, liquid_trial_k,
+                            liquid_trial_composition, liquid_trial_sum, z,
+                            /*is_vapour_trial=*/false, static_cast<int>(gasPhaseIdx), eosRegionIdx,
+                            verbosity, feed_on_root(gasPhaseIdx), stage_cache, &feed);
+        }
         const bool liquid_trial_finds_no_instability
             = (liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial;
         if (ended != nullptr) {
