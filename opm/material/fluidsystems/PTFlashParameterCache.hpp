@@ -181,9 +181,17 @@ public:
      * the two phases are updated; the mixture and pure-component parameters
      * are not. A temperature with derivatives, or a phase whose cubic has a
      * double root, is updated by updatePhase().
+     *
+     * \param startRoots Unless null, the roots of nearby cubics of the phases
+     *                   (compressibility factors), indexed by phase, from
+     *                   which the cache on values solves them (see
+     *                   CubicEOS::computeMolarVolume()); one that is not
+     *                   positive gives none.
      */
     template <class FluidState>
-    void updatePhasesFromValues(const FluidState& fluidState)
+    void updatePhasesFromValues(const FluidState& fluidState,
+                                const std::array<typename MathToolbox<Scalar>::ValueType,
+                                                 numPhases>* startRoots = nullptr)
     {
         if constexpr (std::is_floating_point_v<Scalar>) {
             updatePhase(fluidState, oilPhaseIdx);
@@ -193,6 +201,11 @@ public:
             using Value = std::remove_cvref_t<decltype(scalarValue(std::declval<Scalar>()))>;
             using ValueCubicEOS = Opm::CubicEOS<Value, FluidSystem>;
             PTFlashParameterCache<Value, FluidSystem> values(eosRegionIdx_);
+            if (startRoots != nullptr) {
+                for (unsigned phaseIdx = 0; phaseIdx < numPhases; ++phaseIdx) {
+                    values.lastRoot_[phaseIdx] = (*startRoots)[phaseIdx];
+                }
+            }
             CompositionalFluidState<Value, FluidSystem, /*storeEnthalpy=*/false> valueState;
             for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
                                             static_cast<unsigned>(gasPhaseIdx)}) {
@@ -611,6 +624,9 @@ protected:
 
     unsigned pvtRegionIdx_{0};
     unsigned eosRegionIdx_;
+
+    template <class, class>
+    friend class PTFlashParameterCache;
 };
 
 } // namespace Opm
