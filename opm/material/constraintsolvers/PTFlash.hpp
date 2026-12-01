@@ -305,7 +305,8 @@ protected:
         typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
 
     //! The feed's reference fugacity coefficients of one stability trial,
-    //! which the other trial reuses where the feed has the same root.
+    //! which the other trial reuses where the feed has the same root; with
+    //! one_root, the feed's cubic has one real root, which is both.
     template <class Eval>
     struct FeedEvaluation
     {
@@ -313,6 +314,7 @@ protected:
         Eval pressure{};
         Eval molar_volume{};
         std::array<Eval, numComponents> coefficients{};
+        bool one_root = false;
     };
 
     static constexpr std::size_t numFlashUnknowns = numMisciblePhases * numMiscibleComponents + 1;
@@ -1559,6 +1561,11 @@ protected:
                 for (int compIdx=0; compIdx<numComponents; ++compIdx){
                     reference_fugacity_coefficients[compIdx] = (*reference_coefficients)[compIdx];
                 }
+            } else if (feed != nullptr && feed->valid && feed->one_root
+                       && feed->pressure == trial_state.pressure(reference_phase_idx)) {
+                // The other trial evaluated the feed at this pressure, and its
+                // cubic has one real root: the root of either phase.
+                reference_fugacity_coefficients = feed->coefficients;
             } else {
                 trial_param_cache.updatePhase(trial_state, reference_phase_idx);
                 const FlashEval& reference_pressure = trial_state.pressure(reference_phase_idx);
@@ -1573,7 +1580,8 @@ protected:
                                                           reference_fugacity_coefficients);
                     if (feed != nullptr) {
                         *feed = {true, reference_pressure, reference_volume,
-                                 reference_fugacity_coefficients};
+                                 reference_fugacity_coefficients,
+                                 hasOneRealRoot_(trial_param_cache, reference_phase_idx)};
                     }
                 }
             }
@@ -1818,6 +1826,31 @@ protected:
         }
         OPM_THROW_NOLOG(NumericalProblem, " Stability test did not converge");
     }//end checkStability
+
+    /*!
+     * \brief Whether the cubic of the equation of state of a phase in the
+     *        cache has one real root, as CubicEOS::computeMolarVolume() and
+     *        cubicExtremeRoot() decide it: their coefficients and
+     *        discriminant, evaluated in the same order. Its root is then the
+     *        molar volume of either phase label.
+     */
+    template <class ParamCache>
+    static bool hasOneRealRoot_(const ParamCache& cache, const unsigned phase_idx)
+    {
+        const auto& A = cache.A(phase_idx);
+        const auto& B = cache.B(phase_idx);
+        const auto& m1 = cache.m1(phase_idx);
+        const auto& m2 = cache.m2(phase_idx);
+        using Eval = std::remove_cvref_t<decltype(A)>;
+        const Eval a = 1.0;
+        const Eval b = (m1 + m2 - 1) * B - 1;
+        const Eval c = A + m1 * m2 * B * B - (m1 + m2) * B * (B + 1);
+        const Eval d = -A * B - m1 * m2 * B * B * (B + 1);
+        const Eval p = (3.0 * a * c - b * b) / (3.0 * a * a);
+        const Eval q = (2.0 * b * b * b - 9.0 * a * b * c + 27.0 * d * a * a) / (27.0 * a * a * a);
+        const Eval discriminant = 4.0 * p * p * p + 27.0 * q * q;
+        return discriminant > 0.0;
+    }
 
     /*!
      * \brief The sum of the steps that successive substitution has still to
