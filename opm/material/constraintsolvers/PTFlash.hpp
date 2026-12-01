@@ -117,6 +117,17 @@ class PTFlash
     // A trial started at the stationary point it reached in the cell's last
     // test starts next to it, where second-order steps converge at once.
     static constexpr int warmStabilityNewtonStart = 1;
+    // The skip of the stability test of a single-phase cell, see
+    // stabilityTestSkipped_(): the windows of the moves away from the state
+    // of the cell's last test, for a test whose trials both collapsed
+    // (relative to the critical distance; the temperature in K) and for one
+    // with a trial at a stationary point above the tangent plane (relative
+    // to its distance from the plane).
+    static constexpr Scalar skipCollapsedTolerance = 100;
+    static constexpr Scalar skipTemperatureWindow = 0.3;
+    static constexpr Scalar skipMarginSafety = 10;
+    static constexpr Scalar skipMarginTemperatureWeight = 10;
+    static constexpr Scalar minimumSkipMargin = 1e-4;
     // Substitution steps a cold start takes on the split before the
     // stability test, see flashFirst_(): without a phase below the tangent
     // plane of the feed, and in all.
@@ -162,9 +173,17 @@ public:
      */
     struct Memory
     {
-        //! The flash found the cell single-phase by a stability test.
+        //! The flash found the cell single-phase by a stability test, or
+        //! skipped the test on the memory of one.
         bool stable = false;
         StabilityTrials trials{};
+        //! The state of that test: pressure, temperature, composition.
+        Scalar pressure = 0;
+        Scalar temperature = 0;
+        std::array<Scalar, numComponents> z{};
+        //! The critical distance of that state, see criticalDistance_();
+        //! negative until a skip needs it.
+        Scalar critical_distance = -1;
     };
 
     //! What solve() with a memory uses of it; all off by default.
@@ -174,6 +193,9 @@ public:
         //! solve() with the previous fluid state.
         bool predict = false;
         bool reuse = false;
+        //! APPROXIMATE: a cell that comes in single-phase skips the
+        //! stability test while its state stays close to that of its last
+        //! test, see stabilityTestSkipped_().
         bool phase_memory = false;
         //! A cell that comes in single-phase starts each stability trial at
         //! the stationary point the trial reached in the cell's last test,
@@ -570,19 +592,26 @@ protected:
         // Here, a cold start means there is no usable previous two-phase split
         // (L is outside (0, 1)); a warm start reuses previous K and L values.
         const bool is_cold_start = L_scalar <= 0 || L_scalar >= 1;
+        // A cell that comes in single-phase (L = 0 or 1) with the memory of
+        // a stability test that found it so may skip the test (approximate)
+        // or start its trials where they ended then.
+        const bool labelled_single_phase = L_scalar == 0. || L_scalar == 1.;
+        Scalar critical_distance = last_memory != nullptr ? last_memory->critical_distance : -1.;
+        const bool test_skipped = memory_options != nullptr && memory_options->phase_memory
+            && last_memory != nullptr && last_memory->stable && labelled_single_phase
+            && stabilityTestSkipped_(*last_memory, critical_distance, fluid_state, z_scalar,
+                                     eosRegionIdx);
+        is_single_phase = test_skipped;
         // A cold start first tries the split itself; one that lowers the
         // Gibbs energy below the feed's makes the stability test unnecessary.
         // It leaves the feed on both cubic roots for the stability test.
         std::optional<RootCoefficients> feed_coefficients;
-        const bool split_from_flash_first = is_cold_start
+        const bool split_from_flash_first = is_cold_start && !test_skipped
             && flashFirst_(K_scalar, L_scalar, newton_jacobian, fluid_state, z_scalar,
                            twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity,
                            feed_coefficients);
         const RootCoefficients* feed_on_roots
             = feed_coefficients ? &*feed_coefficients : nullptr;
-        // A cell that comes in single-phase with the memory of a stability
-        // test that found it so starts the trials where they ended then.
-        const bool labelled_single_phase = L_scalar == 0. || L_scalar == 1.;
         const StabilityTrials* warm_trials
             = memory_options != nullptr && memory_options->warm_trials && last_memory != nullptr
                 && last_memory->stable && labelled_single_phase
@@ -590,7 +619,7 @@ protected:
         // How the trials of the test of the feed ended, for the next memory.
         StabilityTrials tested_trials;
         bool stable_by_test = false;
-        if (is_cold_start && !split_from_flash_first) {
+        if (is_cold_start && !split_from_flash_first && !test_skipped) {
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
             }
@@ -765,10 +794,24 @@ protected:
         }
         fluid_state.setLvalue(L_scalar);
         if (next_memory != nullptr) {
-            *next_memory = Memory{};
-            if (stable_by_test) {
-                next_memory->stable = true;
-                next_memory->trials = tested_trials;
+            if (test_skipped) {
+                // The state of the last test stays the reference of the
+                // next skip, so a chain of small moves cannot drift away.
+                const Memory kept = *last_memory;
+                *next_memory = kept;
+                next_memory->critical_distance = critical_distance;
+            }
+            else {
+                *next_memory = Memory{};
+                if (stable_by_test) {
+                    next_memory->stable = true;
+                    next_memory->trials = tested_trials;
+                    next_memory->pressure = Opm::getValue(fluid_state.pressure(oilPhaseIdx));
+                    next_memory->temperature = Opm::getValue(fluid_state.temperature(0));
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        next_memory->z[compIdx] = Opm::getValue(z_scalar[compIdx]);
+                    }
+                }
             }
         }
         return {is_single_phase, newton_jacobian};
@@ -866,6 +909,191 @@ protected:
                             "The relabelled split did not stay two-phase with the liquid-like "
                             "phase as oil when solved again at the phase pressures");
         }
+    }
+
+    /*!
+     * \brief Whether a cell that comes in single-phase skips the stability
+     *        test, from the memory of its last test (APPROXIMATE).
+     *
+     * The memory holds the state of the last test that found the cell
+     * stable and how its trials ended (Rasmussen, Krejbjerg, Michelsen,
+     * Bjurstrom, SPE Reservoir Evaluation & Engineering 9 (2006) 32-38: the
+     * shadow region of the phase envelope; Michelsen, Fluid Phase Equilib. 9
+     * (1982) 1-19):
+     *
+     * - a trial at a stationary point above the tangent plane, at the
+     *   distance \f$m = -\ln S\f$ from it (the smallest of two): the test is
+     *   skipped while \f$m\f$ exceeds minimumSkipMargin and skipMarginSafety
+     *   times the move \f$|\Delta p| / p + \max_i |\Delta z_i| / z_i +
+     *   c_T |\Delta T| / T\f$ (c_T = skipMarginTemperatureWeight): to first
+     *   order such a distance moves by less than the move;
+     * - both trials collapsed onto the feed: while
+     *   \f$t\,(|\Delta p| / p + \max_i |\Delta z_i|) + |\Delta T| / w < b\f$,
+     *   with the critical distance \f$b \le 1\f$ of the tested state
+     *   (criticalDistance_()), t = skipCollapsedTolerance and
+     *   w = skipTemperatureWindow; b is computed once per tested state, and
+     *   only for a move inside the window of b = 1.
+     *
+     * The tested state stays the reference while tests are skipped. A rule,
+     * not a proof: a skip can miss an instability, which is why it is off by
+     * default. Unequal phase pressures are never skipped.
+     *
+     * \param[in,out] critical_distance That of the memory; computed if needed.
+     */
+    template <class FlashFluidState, class ComponentVector>
+    static bool stabilityTestSkipped_(const Memory& memory,
+                                      Scalar& critical_distance,
+                                      const FlashFluidState& fluid_state,
+                                      const ComponentVector& z,
+                                      const unsigned eosRegionIdx)
+    {
+        const Scalar pressure = Opm::getValue(fluid_state.pressure(oilPhaseIdx));
+        if (pressure != Opm::getValue(fluid_state.pressure(gasPhaseIdx)) || !(memory.pressure > 0.)) {
+            return false;
+        }
+        const Scalar temperature = Opm::getValue(fluid_state.temperature(0));
+        const Scalar pressure_move = std::abs(pressure - memory.pressure) / memory.pressure;
+        const Scalar temperature_move = std::abs(temperature - memory.temperature);
+        Scalar composition_move = 0.;
+        Scalar relative_composition_move = 0.;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar change = std::abs(Opm::getValue(z[compIdx]) - memory.z[compIdx]);
+            composition_move = std::max(composition_move, change);
+            if (change > 0.) {
+                relative_composition_move = memory.z[compIdx] > 0.
+                    ? std::max(relative_composition_move, change / memory.z[compIdx])
+                    : std::numeric_limits<Scalar>::infinity();
+            }
+        }
+        Scalar margin = std::numeric_limits<Scalar>::infinity();
+        for (int trial = 0; trial < 2; ++trial) {
+            if (memory.trials.stationary[trial]) {
+                margin = std::min(margin, -std::log(memory.trials.sum[trial]));
+            }
+        }
+        if (std::isfinite(margin) || std::isnan(margin)) {
+            const Scalar move = pressure_move + relative_composition_move
+                + skipMarginTemperatureWeight * temperature_move / temperature;
+            return margin > minimumSkipMargin && margin > skipMarginSafety * move;
+        }
+        const auto inside = [&](const Scalar distance) {
+            return skipCollapsedTolerance * (pressure_move + composition_move)
+                       + temperature_move / skipTemperatureWindow
+                < distance;
+        };
+        if (!inside(1.)) {
+            return false;
+        }
+        if (critical_distance < 0.) {
+            const Scalar distance = criticalDistance_(memory, eosRegionIdx);
+            critical_distance = std::isfinite(distance) ? std::max(distance, Scalar{0.}) : 0.;
+        }
+        return critical_distance > 0. && inside(critical_distance);
+    }
+
+    /*!
+     * \brief Michelsen's critical distance of the tested state of a memory,
+     *
+     * \f[ b = \lambda_{\min}(\mathbf B), \qquad
+     *     B_{ij} = \delta_{ij} + \sqrt{z_i z_j}\,
+     *              n \frac{\partial \ln\varphi_i}{\partial n_j}, \f]
+     *
+     * the curvature of the Gibbs energy of the feed in the scaled mole
+     * numbers \f$2\sqrt{n_i}\f$ on its stable root (Michelsen 1982;
+     * MultiComponentFlash.jl, michelsen_critical_point_measure!). It is one
+     * for an ideal mixture and vanishes at a critical point or on the
+     * spinodal. Zero where the feed cannot be evaluated.
+     */
+    static Scalar criticalDistance_(const Memory& memory, const unsigned eosRegionIdx)
+    {
+        using ScalarFluidState = CompositionalFluidState<Scalar, FluidSystem>;
+        using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
+        ScalarFluidState feed_state;
+        feed_state.setPressure(oilPhaseIdx, memory.pressure);
+        feed_state.setPressure(gasPhaseIdx, memory.pressure);
+        feed_state.setTemperature(memory.temperature);
+        Dune::FieldVector<Scalar, numComponents> z;
+        std::array<Scalar, numComponents> composition;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            z[compIdx] = memory.z[compIdx];
+            composition[compIdx] = memory.z[compIdx];
+            feed_state.setMoleFraction(compIdx, memory.z[compIdx]);
+        }
+        ParamCache param_cache(eosRegionIdx);
+        int stable_phase_idx = static_cast<int>(oilPhaseIdx);
+        try {
+            // The plane evaluates the feed on both roots in the cache.
+            if (!feedTangentPlane_(feed_state, z, param_cache, &stable_phase_idx)) {
+                return 0.;
+            }
+        }
+        catch (const NumericalProblem&) {
+            return 0.;
+        }
+        Dune::FieldMatrix<Scalar, numComponents, numComponents> curvature;
+        if (!fugacityCompositionDerivatives_(param_cache, static_cast<unsigned>(stable_phase_idx),
+                                             memory.pressure, memory.temperature, composition,
+                                             curvature)) {
+            return 0.;
+        }
+        for (int i = 0; i < numComponents; ++i) {
+            for (int j = 0; j < numComponents; ++j) {
+                curvature[i][j] *= std::sqrt(composition[i] * composition[j]);
+            }
+            curvature[i][i] += 1.;
+        }
+        return smallestEigenvalue_(curvature);
+    }
+
+    //! The smallest eigenvalue of a small symmetric matrix, by cyclic Jacobi
+    //! rotations.
+    template <class Matrix>
+    static Scalar smallestEigenvalue_(Matrix a)
+    {
+        constexpr int size = Matrix::rows;
+        for (int sweep = 0; sweep < 50; ++sweep) {
+            Scalar off_diagonal = 0.;
+            Scalar diagonal = 0.;
+            for (int row = 0; row < size; ++row) {
+                diagonal += a[row][row] * a[row][row];
+                for (int col = row + 1; col < size; ++col) {
+                    off_diagonal += a[row][col] * a[row][col];
+                }
+            }
+            if (!(off_diagonal > 1e-30 * diagonal)) {
+                break;
+            }
+            for (int row = 0; row < size; ++row) {
+                for (int col = row + 1; col < size; ++col) {
+                    if (a[row][col] == 0.) {
+                        continue;
+                    }
+                    // The rotation that annihilates a[row][col].
+                    const Scalar theta = (a[col][col] - a[row][row]) / (2. * a[row][col]);
+                    const Scalar t = (theta >= 0. ? 1. : -1.)
+                        / (std::abs(theta) + std::sqrt(theta * theta + 1.));
+                    const Scalar c = 1. / std::sqrt(t * t + 1.);
+                    const Scalar s = t * c;
+                    for (int k = 0; k < size; ++k) {
+                        const Scalar a_kr = a[k][row];
+                        const Scalar a_kc = a[k][col];
+                        a[k][row] = c * a_kr - s * a_kc;
+                        a[k][col] = s * a_kr + c * a_kc;
+                    }
+                    for (int k = 0; k < size; ++k) {
+                        const Scalar a_rk = a[row][k];
+                        const Scalar a_ck = a[col][k];
+                        a[row][k] = c * a_rk - s * a_ck;
+                        a[col][k] = s * a_rk + c * a_ck;
+                    }
+                }
+            }
+        }
+        Scalar smallest = a[0][0];
+        for (int row = 1; row < size; ++row) {
+            smallest = std::min(smallest, a[row][row]);
+        }
+        return smallest;
     }
 
     template <class Vector, class FlashFluidState>
