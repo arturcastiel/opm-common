@@ -1776,8 +1776,10 @@ protected:
                                             Opm::getValue(trial_state.pressure(trial_phase_idx)),
                                             Opm::getValue(trial_state.temperature(trial_phase_idx)),
                                             composition, gradient, growth,
-                                            trivialSolutionMeasure_(evaluated_K)
-                                                >= minShiftedStepDistance)) {
+                                            [&evaluated_K] {
+                                                return trivialSolutionMeasure_(evaluated_K)
+                                                    >= minShiftedStepDistance;
+                                            })) {
                     plain_K = K;
                     tm_before = tm;
                     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
@@ -2077,12 +2079,13 @@ protected:
      * \param w The normalised trial composition, zero for an absent component.
      * \param g The gradient \f$g_i\f$, zero for an absent component.
      * \param[out] growth The factors \f$W_i^{new} / W_i\f$.
-     * \param may_shift Whether a shifted Hessian may give the step.
+     * \param may_shift Called where H is not positive definite: whether a
+     *        shifted Hessian may give the step.
      * \return false where no shift (allowed) makes \f$H\f$ positive definite
      *         or the cubic is degenerate; the trial then continues by
      *         substitution
      */
-    template <class ParamCache>
+    template <class ParamCache, class MayShift>
     static bool stabilityNewtonStep_(const ParamCache& cache,
                                      const unsigned phase_idx,
                                      const Scalar pressure,
@@ -2090,7 +2093,7 @@ protected:
                                      const std::array<Scalar, numComponents>& w,
                                      const std::array<Scalar, numComponents>& g,
                                      std::array<Scalar, numComponents>& growth,
-                                     const bool may_shift)
+                                     const MayShift& may_shift)
     {
         constexpr int n = numComponents;
         Dune::FieldMatrix<Scalar, n, n> H;
@@ -2116,7 +2119,8 @@ protected:
             }
             if (!(diagonal > 1e-12)) {
                 shift = shift == 0. ? firstStabilityNewtonShift : 10. * shift;
-                if (!may_shift || shift > maxStabilityNewtonShift) {
+                if (shift > maxStabilityNewtonShift
+                    || (shift == firstStabilityNewtonShift && !may_shift())) {
                     return false;
                 }
                 H = derivatives;
