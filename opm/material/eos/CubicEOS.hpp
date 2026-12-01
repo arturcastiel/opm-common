@@ -38,6 +38,12 @@
 #include <limits>
 #include <type_traits>
 
+// Whether the closed-form root of the cubic of a phase is polished by
+// Newton's method on values, see CubicEOS::computeMolarVolume().
+#ifndef OPM_CUBIC_ROOT_POLISH
+#define OPM_CUBIC_ROOT_POLISH 1
+#endif
+
 namespace Opm
 {
 /*!
@@ -373,6 +379,9 @@ public:
                 // the middle root, which is unstable, is never taken.
                 root = (isGasPhase || !(Z[0] > B)) ? Z[2] : Z[0];
             }
+            if constexpr (OPM_CUBIC_ROOT_POLISH && std::is_floating_point_v<Evaluation>) {
+                root = polishedRoot_(a2, a3, a4, root);
+            }
         }
         if constexpr (std::is_floating_point_v<Evaluation>) {
             if (lastRoot != nullptr) {
@@ -494,6 +503,41 @@ public:
     }
 
 private:
+    /*!
+     * \brief A root of the cubic \f$Z^3 + a_2 Z^2 + a_3 Z + a_4\f$ from its
+     *        closed form, corrected by Newton's method.
+     *
+     * The closed form subtracts quantities of the size of the coefficients,
+     * so a root much smaller than them keeps only the digits the difference
+     * leaves: the liquid root at a pressure of a few bar or less loses
+     * several, at a hundred pascal half of them. A few Newton steps restore
+     * them. A step is taken only where the cubic increases, as at the
+     * extreme roots, and only as a correction, of at most 1e-6 of the root,
+     * so that the root stays the one the closed form chose.
+     */
+    template <class Value>
+    static Value polishedRoot_(const Value a2, const Value a3, const Value a4, Value Z)
+    {
+        constexpr int maxSteps = 3;
+        constexpr Value maxCorrection = 1e-6;
+        for (int step = 0; step < maxSteps; ++step) {
+            const Value F = ((Z + a2) * Z + a3) * Z + a4;
+            const Value slope = (3 * Z + 2 * a2) * Z + a3;
+            if (!(slope > 0)) {
+                break;
+            }
+            const Value dZ = F / slope;
+            if (!(std::abs(dZ) <= maxCorrection * std::abs(Z))) {
+                break;
+            }
+            Z -= dZ;
+            if (std::abs(dZ) <= 4 * std::numeric_limits<Value>::epsilon() * std::abs(Z)) {
+                break;
+            }
+        }
+        return Z;
+    }
+
     /*!
      * \brief The root of the cubic \f$Z^3 + a_2 Z^2 + a_3 Z + a_4\f$ of
      *        computeMolarVolume() that its closed form takes for the phase,
