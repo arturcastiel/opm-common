@@ -614,7 +614,7 @@ protected:
                            feed_coefficients);
         const RootCoefficients* feed_on_roots
             = feed_coefficients ? &*feed_coefficients : nullptr;
-        const StabilityTrials* warm_trials
+        const StabilityTrials* memory_trials
             = memory_options != nullptr && memory_options->warm_trials && last_memory != nullptr
                 && last_memory->stable && labelled_single_phase
             ? &last_memory->trials : nullptr;
@@ -627,7 +627,7 @@ protected:
             }
             phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                 verbosity, &stage_cache,
-                                feed_on_roots, warm_trials,
+                                feed_on_roots, memory_trials,
                                 next_memory != nullptr ? &tested_trials : nullptr);
             stable_by_test = is_single_phase;
         }
