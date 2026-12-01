@@ -1884,26 +1884,18 @@ protected:
      *        phase, \f$n\,\partial \ln\varphi_i / \partial n_j\f$ at constant
      *        temperature and pressure, with \f$n\f$ the total mole number.
      *
-     * For the general two-parameter cubic of CubicEOS,
-     *
-     * \f[ \ln\varphi_i = \frac{B_i}{B}(Z - 1) - \ln(Z - B)
-     *   + \beta \left(\frac{2 a_i}{A} - \frac{B_i}{B}\right), \quad
-     *   \beta = \frac{A}{(m_1 - m_2) B} \ln\frac{Z + m_2 B}{Z + m_1 B}, \quad
-     *   a_i = \sum_k x_k A_{ik}, \f]
-     *
-     * is differentiated with the mole fractions as independent variables,
-     * \f$\partial A / \partial x_j = 2 a_j\f$, \f$\partial B / \partial x_j = B_j\f$
-     * and \f$\partial Z / \partial x_j = -(F_A\,2 a_j + F_B B_j) / F_Z\f$ from the
-     * cubic \f$F(Z; A, B) = 0\f$. Since \f$\ln\varphi_i\f$ is homogeneous of degree
-     * zero in the mole numbers,
-     * \f$n\,\partial \ln\varphi_i / \partial n_j = D_{ij} - \sum_k x_k D_{ik}\f$
-     * with \f$D_{ij} = \partial \ln\varphi_i / \partial x_j\f$.
+     * Since \f$\ln\varphi_i\f$ is homogeneous of degree zero in the mole
+     * numbers, \f$n\,\partial \ln\varphi_i / \partial n_j = D_{ij} - \sum_k x_k D_{ik}\f$
+     * with \f$D_{ij} = \partial \ln\varphi_i / \partial x_j\f$: those of the
+     * fluid system where it gives them (fugacityCoefficientsAndDerivatives()),
+     * otherwise those of automatic differentiation of its fugacity
+     * coefficients in the mole fractions.
      *
      * \param cache The parameter cache, updated for the phase.
      * \param phase_idx The phase.
      * \param x The normalised phase composition.
      * \param[out] derivatives The matrix, row i for \f$\ln\varphi_i\f$.
-     * \return false where the cubic is degenerate at the cached root
+     * \return false where a derivative is not finite
      */
     template <class ParamCache>
     static bool fugacityCompositionDerivatives_(
@@ -1914,82 +1906,47 @@ protected:
         const std::array<Scalar, numComponents>& x,
         Dune::FieldMatrix<Scalar, numComponents, numComponents>& derivatives)
     {
-        constexpr int n = numComponents;
-        const Scalar A = Opm::getValue(cache.A(phase_idx));
-        const Scalar B = Opm::getValue(cache.B(phase_idx));
-        const Scalar m1 = Opm::getValue(cache.m1(phase_idx));
-        const Scalar m2 = Opm::getValue(cache.m2(phase_idx));
-        const Scalar Z = pressure * Opm::getValue(cache.molarVolume(phase_idx))
-            / (Constants<Scalar>::R * temperature);
-        if (!(A > 0. && B > 0. && Z > B)) {
-            return false;
+        std::array<std::array<Scalar, numComponents>, numComponents> composition_derivatives;
+        if constexpr (hasAnalyticFugacityDerivatives_
+                      && std::is_same_v<ParamCache, typename FluidSystem::template ParameterCache<Scalar>>) {
+            CompositionalFluidState<Scalar, FluidSystem> state;
+            state.setPressure(phase_idx, pressure);
+            state.setTemperature(temperature);
+            setPhaseMoleFractions_(state, phase_idx, x);
+            std::array<Scalar, numComponents> coefficients;
+            FluidSystem::fugacityCoefficientsAndDerivatives(state, cache, phase_idx, coefficients,
+                                                            &composition_derivatives);
         }
-
-        // The cubic of CubicEOS::computeMolarVolume() and its partial derivatives.
-        const Scalar c2 = (m1 + m2 - 1.) * B - 1.;
-        const Scalar c1 = A + m1 * m2 * B * B - (m1 + m2) * B * (B + 1.);
-        const Scalar F_Z = (3. * Z + 2. * c2) * Z + c1;
-        const Scalar F_A = Z - B;
-        const Scalar F_B = (m1 + m2 - 1.) * Z * Z
-            + (2. * m1 * m2 * B - (m1 + m2) * (2. * B + 1.)) * Z
-            - A - m1 * m2 * (3. * B * B + 2. * B);
-        if (!(std::abs(F_Z) > 1e-12 * (1. + std::abs(c1)))) {
-            return false;
-        }
-
-        // Per component j: dZ/dx_j, and with it the x_j-derivatives of the
-        // terms of ln phi_i that do not depend on i.
-        const Scalar inv_A = 1. / A;
-        const Scalar inv_B = 1. / B;
-        const Scalar Zp2 = Z + m2 * B;
-        const Scalar Zp1 = Z + m1 * B;
-        const Scalar inv_Zp2 = 1. / Zp2;
-        const Scalar inv_Zp1 = 1. / Zp1;
-        const Scalar inv_ZmB = 1. / (Z - B);
-        const Scalar inv_F_Z = 1. / F_Z;
-        const Scalar coefficient = A * inv_B / (m1 - m2);
-        const Scalar beta = coefficient * std::log(Zp2 * inv_Zp1);
-        std::array<std::array<Scalar, n>, n> A_ij;
-        std::array<Scalar, n> a, Bi, gamma, u, v, dbeta;
-        Scalar mean_u = 0., mean_v = 0., mean_dbeta = 0.;
-        for (int j = 0; j < n; ++j) {
-            a[j] = 0.;
-            for (int k = 0; k < n; ++k) {
-                A_ij[j][k] = Opm::getValue(cache.aCache(phase_idx, j, k));
-                a[j] += A_ij[j][k] * x[k];
+        else {
+            using Eval = DenseAd::Evaluation<Scalar, numComponents>;
+            CompositionalFluidState<Eval, FluidSystem> state;
+            state.setPressure(phase_idx, Eval(pressure));
+            state.setTemperature(Eval(temperature));
+            std::array<Eval, numComponents> composition;
+            for (int j = 0; j < numComponents; ++j) {
+                composition[j] = Eval::createVariable(x[j], j);
             }
-            Bi[j] = Opm::getValue(cache.Bi(phase_idx, j));
-            gamma[j] = 2. * a[j] * inv_A - Bi[j] * inv_B;
-            const Scalar dZ = -(F_A * 2. * a[j] + F_B * Bi[j]) * inv_F_Z;
-            u[j] = (dZ - (Z - 1.) * Bi[j] * inv_B) * inv_B;
-            v[j] = (Bi[j] - dZ) * inv_ZmB;
-            dbeta[j] = beta * gamma[j]
-                + coefficient * ((dZ + m2 * Bi[j]) * inv_Zp2 - (dZ + m1 * Bi[j]) * inv_Zp1);
-            mean_u += x[j] * u[j];
-            mean_v += x[j] * v[j];
-            mean_dbeta += x[j] * dbeta[j];
+            setPhaseMoleFractions_(state, phase_idx, composition);
+            typename FluidSystem::template ParameterCache<Eval> eval_cache(cache.eosRegionIndex());
+            eval_cache.updatePhase(state, phase_idx);
+            for (int i = 0; i < numComponents; ++i) {
+                const Eval ln_phi
+                    = log(FluidSystem::fugacityCoefficient(state, eval_cache, phase_idx, i));
+                for (int j = 0; j < numComponents; ++j) {
+                    composition_derivatives[i][j] = ln_phi.derivative(j);
+                }
+            }
         }
-        // D_ij = d ln phi_i / d x_j
-        //      = B_i u_j + v_j + gamma_i dbeta_j
-        //        + beta (2 A_ij / A - 4 a_i a_j / A^2 + B_i B_j / B^2),
-        // and with sum_j x_j A_ij = a_i, sum_j x_j a_j = A, sum_j x_j B_j = B
-        // its x-weighted row sum is B_i mean_u + mean_v + gamma_i (mean_dbeta - beta).
-        // The difference is symmetric, so one triangle is evaluated.
-        const Scalar c_A = 2. * beta * inv_A;
-        const Scalar c_aa = 4. * beta * inv_A * inv_A;
-        const Scalar c_BB = beta * inv_B * inv_B;
-        for (int j = 0; j < n; ++j) {
-            u[j] -= mean_u;
-            v[j] -= mean_v;
-            dbeta[j] += beta - mean_dbeta;
-        }
-        for (int i = 0; i < n; ++i) {
-            for (int j = 0; j <= i; ++j) {
-                const Scalar value = Bi[i] * u[j] + v[j] + gamma[i] * dbeta[j]
-                    + c_A * A_ij[i][j]
-                    - c_aa * a[i] * a[j] + c_BB * Bi[i] * Bi[j];
-                derivatives[i][j] = value;
-                derivatives[j][i] = value;
+        for (int i = 0; i < numComponents; ++i) {
+            Scalar weighted = 0.;
+            for (int k = 0; k < numComponents; ++k) {
+                weighted += x[k] * composition_derivatives[i][k];
+            }
+            for (int j = 0; j < numComponents; ++j) {
+                derivatives[i][j] = composition_derivatives[i][j] - weighted;
+                if (!std::isfinite(derivatives[i][j])) {
+                    return false;
+                }
             }
         }
         return true;
