@@ -25,13 +25,16 @@
 /*!
  * \file
  *
- * \brief The analytic derivatives of the logarithms of the cubic
- *        equation-of-state fugacity coefficients in the phase mole fractions:
- *        - the coefficients are those of fugacityCoefficient(), bit for bit;
- *        - the derivatives are those automatic differentiation gives, to
- *          1e-10, for every equation of state, on liquid and vapour roots;
+ * \brief The derivatives of the logarithms of the cubic equation-of-state
+ *        fugacity coefficients in the phase mole fractions that the fluid
+ *        system gives, from one evaluation of the phase with automatic
+ *        derivatives in its own mole fractions [and pressure]:
+ *        - the coefficients are those of fugacityCoefficient() to round-off;
+ *        - the derivatives are those of automatic differentiation of
+ *          fugacityCoefficient() in all variables, to 1e-10, for every
+ *          equation of state, on liquid and vapour roots;
  *        - so are the pressure derivatives, given with the same coefficients
- *          and composition derivatives;
+ *          and composition derivatives to round-off;
  *        - the mole-number derivatives formed from them are symmetric and
  *          satisfy the Gibbs-Duhem relation.
  */
@@ -52,7 +55,6 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <cstring>
 #include <type_traits>
 #include <vector>
 
@@ -94,9 +96,11 @@ struct Fixture
     }
 };
 
-bool sameBits(const double a, const double b)
+// Equal to round-off: the evaluations with derivatives compute the cubic
+// root with their own operations.
+bool roundOff(const double a, const double b)
 {
-    return std::memcmp(&a, &b, sizeof(double)) == 0;
+    return std::abs(a - b) <= 1e-13 * std::max(std::abs(a), std::abs(b));
 }
 
 const std::vector<EOSType> eosTypes {EOSType::PR, EOSType::PRCORR, EOSType::SRK, EOSType::RK};
@@ -179,7 +183,7 @@ BOOST_AUTO_TEST_CASE(DerivativesAreThoseOfAutomaticDifferentiation)
                     for (int i = 0; i < numComponents; ++i) {
                         const Scalar reference
                             = FluidSystem::fugacityCoefficient(fs, cache, phaseIdx, i);
-                        BOOST_CHECK(sameBits(coefficients[i], reference));
+                        BOOST_CHECK(roundOff(coefficients[i], reference));
                         const Eval lnPhi
                             = log(FluidSystem::fugacityCoefficient(adFs, adCache, phaseIdx, i));
                         for (int j = 0; j < numComponents; ++j) {
@@ -235,9 +239,10 @@ BOOST_AUTO_TEST_CASE(PressureDerivativesAreThoseOfAutomaticDifferentiation)
                     adCache.updatePhase(adFs, phaseIdx);
 
                     for (int i = 0; i < numComponents; ++i) {
-                        BOOST_CHECK(sameBits(coefficients[i], reference[i]));
+                        BOOST_CHECK(roundOff(coefficients[i], reference[i]));
                         for (int j = 0; j < numComponents; ++j) {
-                            BOOST_CHECK(sameBits(derivatives[i][j], referenceDerivatives[i][j]));
+                            BOOST_CHECK_SMALL(derivatives[i][j] - referenceDerivatives[i][j],
+                                              1e-12 * std::max(1.0, std::abs(referenceDerivatives[i][j])));
                         }
                         const PressureEval lnPhi
                             = log(FluidSystem::fugacityCoefficient(adFs, adCache, phaseIdx, i));
