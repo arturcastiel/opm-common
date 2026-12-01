@@ -238,9 +238,10 @@ public:
      * little, and its trial phase converges again in a few steps; it starts
      * with second-order steps (see checkStability_()). A warm trial that
      * collapses onto the feed has lost its stationary point and is grown
-     * again from the incoming ratios. The trials still decide, so the test's
-     * answer is that of a test from the incoming ratios wherever both reach
-     * the same stationary points.
+     * again from the incoming ratios. A cell the warm trials find unstable
+     * is tested again from the incoming ratios, so its split starts as
+     * without the memory. The answer is then that of the flash without the
+     * memory wherever the warm and the cold trials agree on stability.
      *
      * \param last The memory of the cell's last flash, or nullptr.
      * \param[out] next The memory of this flash.
@@ -635,10 +636,20 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
             }
+            const ScalarVector incoming_K = K_scalar;
             phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                 verbosity, &stage_cache,
                                 feed_on_roots, memory_trials,
                                 next_memory != nullptr ? &tested_trials : nullptr);
+            // A cell that turns unstable is tested again from the incoming
+            // ratios, as without the memory: the split then starts from the
+            // same ratios, and its answer does not depend on the memory.
+            if (!is_single_phase && memory_trials != nullptr) {
+                K_scalar = incoming_K;
+                phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
+                                    verbosity, &stage_cache, feed_on_roots, nullptr,
+                                    next_memory != nullptr ? &tested_trials : nullptr);
+            }
             stable_by_test = is_single_phase;
         }
         if (verbosity >= 1) {
