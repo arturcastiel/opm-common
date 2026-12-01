@@ -643,11 +643,88 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
 
             const auto fugCoeff =
                 CubicEOS::computeFugacityCoefficient(fluidState, paramCache, phaseIdx, compIdx);
-            const auto translation =
-                exp(-volumeShift(compIdx, paramCache.eosRegionIndex())
-                    * paramCache.Bi(phaseIdx, compIdx));
+            // exp(-s_c B_c), computed with B_c by the parameter cache.
+            const auto translation = paramCache.volumeTranslationFactor(phaseIdx, compIdx);
 
             return decay<LhsEval>(fugCoeff * translation);
+        }
+
+        /*!
+         * \brief The fugacity coefficients of all components in a phase,
+         *        fugacityCoefficient() of each component with the terms the
+         *        components share evaluated once.
+         *
+         * \param fugCoeffs Receives the coefficient of component i at index i.
+         */
+        template <class FluidState, class Coefficients, class ParamCacheEval>
+        static void fugacityCoefficients(const FluidState& fluidState,
+                                         const ParameterCache<ParamCacheEval>& paramCache,
+                                         unsigned phaseIdx,
+                                         Coefficients& fugCoeffs)
+        {
+            using LhsEval = typename FluidState::ValueType;
+            if (waterEnabled && phaseIdx == static_cast<unsigned int>(waterPhaseIdx)) {
+                for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    fugCoeffs[compIdx] = LhsEval(0.0);
+                }
+                return;
+            }
+
+            assert(isConsistent());
+            assert(phaseIdx < numPhases);
+
+            CubicEOS::computeFugacityCoefficients(fluidState, paramCache, phaseIdx, fugCoeffs);
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const auto translation = paramCache.volumeTranslationFactor(phaseIdx, compIdx);
+                fugCoeffs[compIdx] = decay<LhsEval>(fugCoeffs[compIdx] * translation);
+            }
+        }
+
+        /*!
+         * \brief The fugacity coefficients of all components of an oil or gas
+         *        phase on values, as fugacityCoefficient() gives them, and the
+         *        derivatives of their logarithms in the mole fractions of the
+         *        phase [and in its pressure], see
+         *        CubicEOS::computeFugacityCoefficientsAndDerivatives().
+         *
+         * The translation factor \f$\exp(-s_i B_i)\f$ does not depend on the
+         * composition; it adds \f$-s_i B_i / p\f$ to the pressure derivative,
+         * as \f$B_i\f$ is proportional to the pressure, also for a
+         * coefficient at its limits.
+         *
+         * \param lnPhiDerivatives Receives \f$\partial \ln\phi_i / \partial x_j\f$
+         *                         at [i][j], unless it is null.
+         * \param lnPhiPressureDerivatives Receives \f$\partial \ln\phi_i / \partial p\f$
+         *                                 at i, unless it is null.
+         */
+        template <class FluidState, class Coefficients, class Derivatives, class ParamCacheEval>
+        static void fugacityCoefficientsAndDerivatives(const FluidState& fluidState,
+                                                       const ParameterCache<ParamCacheEval>& paramCache,
+                                                       unsigned phaseIdx,
+                                                       Coefficients& fugCoeffs,
+                                                       Derivatives* lnPhiDerivatives,
+                                                       Coefficients* lnPhiPressureDerivatives = nullptr)
+        {
+            assert(isConsistent());
+            assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
+                   || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
+
+            CubicEOS::computeFugacityCoefficientsAndDerivatives(
+                fluidState, paramCache, phaseIdx, fugCoeffs, lnPhiDerivatives,
+                lnPhiPressureDerivatives);
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                // Without a shift the factor is exp(-0) = 1.
+                const Scalar shift = volumeShift(compIdx, paramCache.eosRegionIndex());
+                if (shift == 0.0) {
+                    continue;
+                }
+                const auto translation = exp(-shift * paramCache.Bi(phaseIdx, compIdx));
+                fugCoeffs[compIdx] = fugCoeffs[compIdx] * translation;
+                if (lnPhiPressureDerivatives != nullptr) {
+                    (*lnPhiPressureDerivatives)[compIdx]
+                        -= shift * paramCache.Bi(phaseIdx, compIdx) / fluidState.pressure(phaseIdx);
+                }
+            }
         }
 
         // TODO: the following interfaces are needed by function checkFluidSystem()
@@ -758,14 +835,22 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         }
 
         // Rejects a region the fluid system does not hold.
+        // Every component property passes through this check, so the throw
+        // is kept out of line and the check itself inlines into the caller.
         static void checkEosRegion_(const unsigned eosRegionIdx)
         {
-            if (eosRegionIdx >= numEosRegions()) {
-                throw std::out_of_range {
-                    fmt::format("EOS region {} is selected, but the fluid system has {}.",
-                                eosRegionIdx + 1, numEosRegions())
-                };
+            if (eosRegionIdx >= numEosRegions()) [[unlikely]] {
+                throwEosRegion_(eosRegionIdx);
             }
+        }
+
+        [[noreturn, gnu::noinline, gnu::cold]]
+        static void throwEosRegion_(const unsigned eosRegionIdx)
+        {
+            throw std::out_of_range {
+                fmt::format("EOS region {} is selected, but the fluid system has {}.",
+                            eosRegionIdx + 1, numEosRegions())
+            };
         }
 
         static const std::vector<ComponentParam>&
