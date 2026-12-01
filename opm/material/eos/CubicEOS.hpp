@@ -312,6 +312,7 @@ public:
                                                           Params& params,
                                                           unsigned phaseIdx,
                                                           bool isGasPhase,
+                                                          [[maybe_unused]]
                                                           typename FluidState::ValueType* lastRoot
                                                           = nullptr)
     {
