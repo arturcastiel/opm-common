@@ -448,6 +448,137 @@ unsigned cubicRoots(SolContainer* sol,
     }
     return 3;
 }
+/*!
+ * \ingroup Math
+ * \brief The smallest or the largest real root of a cubic polynomial, as
+ *        cubicRoots() computes it.
+ *
+ * cubicRoots() evaluates all three roots when they are real. Where only an
+ * extreme one is used, such as the liquid or vapour root of a cubic equation
+ * of state, the others need not be evaluated: of the three trigonometric
+ * roots \f$2\sqrt{-p/3}\cos(\theta - 2\pi k/3) - b/(3a)\f$ with
+ * \f$\theta \in [0, \pi/3]\f$, \f$k = 0\f$ is the largest and \f$k = 2\f$ the
+ * smallest. Close to a double root, where rounding could order two roots
+ * differently, all three are evaluated and sorted as in cubicRoots(), so the
+ * root returned is always the one cubicRoots() returns at that position.
+ * Every other branch is that of cubicRoots().
+ *
+ * \param sol Receives the requested root where cubicRoots() stores it: the
+ *            smallest at sol[0], the largest at sol[numSol - 1]. With three
+ *            roots the other entries are unspecified.
+ * \param largest Whether the largest or the smallest root is requested.
+ * \return The number of real roots, as cubicRoots().
+ */
+template <class Scalar, class SolContainer>
+unsigned cubicExtremeRoot(SolContainer* sol,
+                          Scalar a,
+                          Scalar b,
+                          Scalar c,
+                          Scalar d,
+                          bool largest)
+{
+    // reduces to a quadratic polynomial
+    if (std::abs(scalarValue(a)) < 1e-30)
+        return invertQuadraticPolynomial(sol, b, c, d);
+
+    // We need to reduce the cubic equation to its "depressed cubic" form (however strange that sounds)
+    // Depressed cubic form: t^3 + p*t + q, where x = t - b/3*a is the transform we use when we have
+    // roots for t. p and q are defined below.
+    // Formula for p and q:
+    Scalar p = (3.0 * a * c - b * b) / (3.0 * a * a);
+    Scalar q = (2.0 * b * b * b - 9.0 * a * b * c + 27.0 * d * a * a) / (27.0 * a * a * a);
+
+    // Check if we have three or one real root by looking at the discriminant, and solve accordingly with
+    // correct formula
+    Scalar discr = 4.0 * p * p * p + 27.0 * q * q;
+    // Near a double root, rounding can put the acos or acosh argument on or
+    // beyond the boundary of its domain although the discriminant is nonzero.
+    // The double-root formulas are the limit there; for a positive
+    // discriminant only their simple root is real.
+    if (discr < 0.0) {
+        // Find three real roots of a depressed cubic, using the trigonometric method
+        // Help calculation
+        const Scalar arg = ((3.0 * q) / (2.0 * p)) * sqrt(-3.0 / p);
+        if (abs(arg) < 1.0) {
+            Scalar theta = (1.0 / 3.0) * acos(arg);
+            const Scalar radius = 2.0 * sqrt(-p / 3.0);
+            const Scalar shift = b / (3.0 * a);
+
+            // Away from a double root (theta near 0 or pi/3) and from a triple
+            // root (radius small against the shift), the roots differ by far
+            // more than their rounding errors, so the extreme one is known
+            // without sorting.
+            constexpr double angleMargin = 1e-6;
+            const double angle = scalarValue(theta);
+            const bool separated = scalarValue(radius) > 1e-6 * std::abs(scalarValue(shift));
+            if (separated && largest && angle < std::numbers::pi / 3.0 - angleMargin) {
+                sol[2] = radius * cos(theta) - shift;
+                return 3;
+            }
+            if (separated && !largest && angle > angleMargin) {
+                sol[0] = radius * cos(theta - ((4.0 * std::numbers::pi) / 3.0)) - shift;
+                return 3;
+            }
+
+            // All three, sorted, as cubicRoots().
+            sol[0] = radius * cos(theta) - shift;
+            sol[1] = radius * cos(theta - ((2.0 * std::numbers::pi) / 3.0)) - shift;
+            sol[2] = radius * cos(theta - ((4.0 * std::numbers::pi) / 3.0)) - shift;
+            std::sort(sol, sol + 3);
+            return 3;
+        }
+    }
+    else if (discr > 0.0) {
+
+        // Find one real root of a depressed cubic using hyperbolic method. Different solutions depending on
+        // sign of p
+        if (p < 0) {
+            // Help calculation
+            const Scalar arg = ((-3.0 * abs(q)) / (2.0 * p)) * sqrt(-3.0 / p);
+            if (arg > 1.0) {
+                Scalar theta = (1.0 / 3.0) * acosh(arg);
+
+                // Root, transformed to the output solution
+                const Scalar t = ((-2.0 * abs(q)) / q) * sqrt(-p / 3.0) * cosh(theta);
+                sol[0] = t - b / (3.0 * a);
+                return 1;
+            }
+            sol[0] = cubicSimpleRootDerivatives_<Scalar>((3.0 * q / p) - b / (3.0 * a), a, b, c, d);
+            return 1;
+        }
+        else if (p > 0) {
+            // Help calculation
+            Scalar theta = (1.0 / 3.0) * asinh( ((3.0 * q) / (2.0 * p)) * sqrt(3.0 / p) );
+            // Root, transformed to the output solution
+            const Scalar t = -2.0 * sqrt(p / 3.0) * sinh(theta);
+            sol[0] = t - b / (3.0 * a);
+            return 1;
+        }
+        else {
+            // p = 0 leaves t^3 + q = 0, with q nonzero for a positive discriminant.
+            // p is zero in value only, so the root takes its derivatives from the cubic.
+            const Scalar t = -(q / abs(q)) * pow(abs(q), 1.0 / 3.0);
+            sol[0] = cubicSimpleRootDerivatives_<Scalar>(t - b / (3.0 * a), a, b, c, d);
+            return 1;
+        }
+    }
+
+    // The discriminant, 4*p^3 + 27*q^2, is zero, or negative with the acos argument
+    // rounded out of its domain: a double or triple root
+    // If p = 0 then also q = 0, and t = 0 is a triple root
+    if (p == 0) {
+        sol[0] = sol[1] = sol[2] = 0.0 - b / (3.0 * a);
+    }
+    // If p != 0, then we have a simple root and a double root
+    else {
+        // The simple root takes its derivatives from the cubic. The double root has
+        // unbounded true derivatives; it takes those of the pair's mean, -(b/a + x0)/2.
+        sol[0] = cubicSimpleRootDerivatives_<Scalar>((3.0 * q / p) - b / (3.0 * a), a, b, c, d);
+        sol[1] = sol[2] = -0.5 * (b / a + sol[0]);
+        std::sort(sol, sol + 3);
+    }
+    return 3;
+}
 } // end Opm
 
 #endif
