@@ -225,6 +225,9 @@ public:
             }
             fluid_state.setLvalue(previous.L());
         }
+        else {
+            OPM_FLASH_COUNT(predictedStarts);
+        }
         return solve(fluid_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
     }
 
