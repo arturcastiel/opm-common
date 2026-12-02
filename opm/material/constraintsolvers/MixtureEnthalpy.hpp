@@ -316,6 +316,24 @@ struct MixtureEnthalpy {
              - Constants<Scalar>::R * T * T * dSdT;
     }
 
+    /*!
+     * \brief sum_i w_i ln(phi_i) of phase phaseIdx on the cubic root of that
+     *        phase, in the closed form documented at phaseResidualEnthalpy,
+     *        with a parameter cache that the call updates for that phase.
+     *
+     * Generic in the fluid state's value type: on a state whose temperature
+     * is its one AD variable, -R T^2 times the derivative is the residual
+     * enthalpy of the phase, as mixtureEnthalpy() takes it.
+     */
+    template <class FluidState, class ParamCache>
+    static typename FluidState::ValueType
+    phaseSumLnPhi(const FluidState& fluidState,
+                  ParamCache& paramCache,
+                  const unsigned phaseIdx)
+    {
+        return phaseSumLnPhi_(fluidState, paramCache, phaseIdx);
+    }
+
 private:
     //! Half-width [K] of the central difference in departurePhaseEnthalpy:
     //! about where its truncation error, of order step^2, and its round-off,
