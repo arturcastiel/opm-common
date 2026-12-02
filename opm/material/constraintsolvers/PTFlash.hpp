@@ -266,7 +266,7 @@ protected:
             }
             // A cell whose last test left a certificate skips the test where the
             // certificate shows the feed stable (PTFlashCertificate.hpp).
-            const typename CertifiedSkip::Check certificate(fluid_state, z_scalar, eosRegionIdx);
+            typename CertifiedSkip::Check certificate(fluid_state, z_scalar, eosRegionIdx);
             if (certificate.skip()) {
                 // what the test does for a stable feed
                 is_single_phase = true;
@@ -279,7 +279,7 @@ protected:
                 typename CertifiedSkip::Trials trials;
                 phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
                                     eosRegionIdx, verbosity, &trials);
-                certificate.record(is_single_phase, trials);
+                certificate.record(is_single_phase, trials, fluid_state, z_scalar, eosRegionIdx);
             }
         }
         if (verbosity >= 1) {

@@ -269,9 +269,11 @@ public:
     /*!
      * \brief The check at the stability test of a cold start.
      *
-     * Where a scope is open, it evaluates the feed on both roots and decides
-     * from the cell's certificate whether the test may be skipped; after a
-     * test, record() keeps the certificate of a stable result.
+     * Where a scope is open and the cell has a certificate, it evaluates the
+     * feed on both roots and decides whether the test may be skipped; after a
+     * test, record() keeps the certificate of a stable result. The feed is
+     * evaluated only where a certificate is checked or kept: a cell whose
+     * trials collapse costs nothing.
      */
     class Check
     {
@@ -292,19 +294,19 @@ public:
                 ++counters.unequalPressures;
                 return;
             }
+            equalPressures_ = true;
             pressure_ = oil_pressure;
             temperature_ = getValue(fluid_state.temperature(0));
-            evaluated_ = feedPlane_(fluid_state, z, eosRegionIdx);
-            if (!evaluated_) {
-                return;
-            }
             const Certificate& certificate = scope_->certificate();
             if (!certificate.valid || certificate.cellIdx != scope_->cellIdx()
                 || certificate.temperature != temperature_) {
                 ++counters.uncertified;
                 return;
             }
-            certified_ = certificate.margin - bound_(certificate) > marginTolerance;
+            evaluated_ = true;
+            feedEvaluated_ = feedPlane_(fluid_state, z, eosRegionIdx);
+            certified_ = feedEvaluated_
+                && certificate.margin - bound_(certificate) > marginTolerance;
             if (!certified_) {
                 ++counters.tooShort;
             }
@@ -324,9 +326,15 @@ public:
          *        the cell a certificate; any other result removes it.
          *
          * In check mode a certified feed keeps the certificate it had, as the
-         * skip does; the test's result is compared with it.
+         * skip does; the test's result is compared with it. The arguments after
+         * \p trials are those of the constructor.
          */
-        void record(const bool is_stable, const Trials& trials) const
+        template <class FlashFluidState, class ComponentVector>
+        void record(const bool is_stable,
+                    const Trials& trials,
+                    const FlashFluidState& fluid_state,
+                    const ComponentVector& z,
+                    const unsigned eosRegionIdx)
         {
             if (scope_ == nullptr) {
                 return;
@@ -342,7 +350,7 @@ public:
                 return;
             }
             certificate.valid = false;
-            if (!is_stable || !evaluated_) {
+            if (!is_stable || !equalPressures_) {
                 return;
             }
             Scalar margin = std::numeric_limits<Scalar>::infinity();
@@ -358,6 +366,13 @@ public:
             }
             if (!(margin > marginTolerance)) {
                 ++counters.noMargin;
+                return;
+            }
+            if (!evaluated_) {
+                evaluated_ = true;
+                feedEvaluated_ = feedPlane_(fluid_state, z, eosRegionIdx);
+            }
+            if (!feedEvaluated_) {
                 return;
             }
             certificate.valid = true;
@@ -435,7 +450,9 @@ public:
         }
 
         Scope* scope_;
+        bool equalPressures_ = false;
         bool evaluated_ = false;
+        bool feedEvaluated_ = false;
         bool certified_ = false;
         Scalar pressure_ = 0;
         Scalar temperature_ = 0;
