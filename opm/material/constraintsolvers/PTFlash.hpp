@@ -813,6 +813,10 @@ protected:
      * side of the pressures with three; the root on the low-pressure side is the
      * vapour that the three-root states next to it are labelled. With three
      * roots the stability test has chosen the phase, and this returns false.
+     *
+     * With one root both labels give it, so a liquid root at or below the
+     * pseudo-critical volume answers false whatever the number of roots: the
+     * vapour root is evaluated only above it.
      */
     template <class FlashFluidState, class Vector>
     static bool singleRootIsVapour_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx)
@@ -822,18 +826,18 @@ protected:
         ParamCache param_cache(eosRegionIdx);
         param_cache.updatePhase(fluid_state, oilPhaseIdx);
         const Scalar liquid_root = Opm::getValue(param_cache.molarVolume(oilPhaseIdx));
-        param_cache.updatePhase(fluid_state, gasPhaseIdx);
-        const Scalar vapour_root = Opm::getValue(param_cache.molarVolume(gasPhaseIdx));
-        if (liquid_root != vapour_root) {
-            return false;
-        }
         Scalar critical_volume = 0;
         for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
             // m3/kmol to m3/mol
             critical_volume += Opm::getValue(z[compIdx])
                 * FluidSystem::criticalVolume(compIdx, eosRegionIdx) * 1.e-3;
         }
-        return vapour_root > critical_volume;
+        if (!(liquid_root > critical_volume)) {
+            return false;
+        }
+        param_cache.updatePhase(fluid_state, gasPhaseIdx);
+        const Scalar vapour_root = Opm::getValue(param_cache.molarVolume(gasPhaseIdx));
+        return liquid_root == vapour_root;
     }
 
     template <class Vector, class FlashFluidState>

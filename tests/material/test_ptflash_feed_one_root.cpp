@@ -85,5 +85,8 @@ BOOST_AUTO_TEST_CASE(OneEvaluationOfTheFeed)
     BOOST_CHECK(single);
     BOOST_CHECK_EQUAL(fs.L(), 1.0);
     BOOST_CHECK_EQUAL(statistics.stabilityTests, 1);
-    BOOST_CHECK_EQUAL(statistics.eosUpdates, statistics.stabilityIterations + 1 + 2);
+    // The last one is the label of the single phase (singleRootIsVapour_()):
+    // its liquid root lies below the pseudo-critical volume, so the vapour root
+    // is not evaluated.
+    BOOST_CHECK_EQUAL(statistics.eosUpdates, statistics.stabilityIterations + 1 + 2 + 1);
 }
