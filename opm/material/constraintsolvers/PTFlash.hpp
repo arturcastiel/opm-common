@@ -122,6 +122,13 @@ class PTFlash
     static constexpr Scalar firstStabilityNewtonShift = 1e-2;
     static constexpr Scalar maxStabilityNewtonShift = 1.0;
     static constexpr Scalar minShiftedStepDistance = 1e-2;
+    // A trial point at least minShiftedStepDistance from the feed whose
+    // modified tangent-plane distance is below -earlyInstabilityMargin, and
+    // below that of the feed on the trial's root by as much, proves the feed
+    // unstable, and the trial stops there, see checkStability_(). The margin
+    // keeps a trial that ends barely below the plane, next to a critical
+    // point, to its stationary point: the split from there is seed-sensitive.
+    static constexpr Scalar earlyInstabilityMargin = 1e-3;
     // A trial started at the stationary point it reached in the cell's last
     // test starts next to it, where second-order steps converge at once.
     static constexpr int warmStabilityNewtonStart = 1;
@@ -632,6 +639,10 @@ protected:
         // How the trials of the test of the feed ended, for the next memory.
         StabilityTrials tested_trials;
         bool stable_by_test = false;
+        // The ratios the test starts from, and whether a trial of it stopped
+        // at a point that proves the instability.
+        const ScalarVector test_start_K = K_scalar;
+        bool test_stopped_early = false;
         if (is_cold_start && !split_from_flash_first && !test_skipped) {
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
@@ -640,7 +651,8 @@ protected:
             phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                 verbosity, &stage_cache,
                                 feed_on_roots, memory_trials,
-                                next_memory != nullptr ? &tested_trials : nullptr);
+                                next_memory != nullptr ? &tested_trials : nullptr,
+                                &test_stopped_early);
             // A cell that turns unstable is tested again from the incoming
             // ratios, as without the memory: the split then starts from the
             // same ratios, and its answer does not depend on the memory.
@@ -648,7 +660,8 @@ protected:
                 K_scalar = incoming_K;
                 phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                     verbosity, &stage_cache, feed_on_roots, nullptr,
-                                    next_memory != nullptr ? &tested_trials : nullptr);
+                                    next_memory != nullptr ? &tested_trials : nullptr,
+                                    &test_stopped_early);
             }
             stable_by_test = is_single_phase;
         }
@@ -697,13 +710,25 @@ protected:
             };
 
             // Rachford Rice equation to get initial L for composition solver
-            const bool split_succeeded = try_solve_split([&](const auto& error) {
+            const auto reassess = [&](const auto& error) {
                 if (verbosity >= 1) {
                     OpmLog::debug(fmt::format(
                         "The two-phase flash was rejected ({}); reassessing phase stability.",
                         error.what()));
                 }
-            });
+            };
+            bool split_succeeded = try_solve_split(reassess);
+            // A split started at the point where a trial stopped early that
+            // fails, or collapses onto coincident phases, starts again from
+            // the trials of the test grown to their stationary points.
+            if (test_stopped_early
+                && (!split_succeeded
+                    || (phasesCoincide_(fluid_state) && L_scalar != 0 && L_scalar != 1))) {
+                K_scalar = test_start_K;
+                phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
+                                    verbosity, &stage_cache, feed_on_roots);
+                split_succeeded = !is_single_phase && try_solve_split(reassess);
+            }
 
             // Substitution ends exactly at L = 0 or 1 when it collapses the trial
             // phase. Take this before the classification below clamps L.
@@ -1577,13 +1602,17 @@ protected:
      *        second-order steps from its first evaluation; where it collapses
      *        onto the feed, it is grown again from \p K.
      * \param[out] ended If given, how the trials ended.
+     * \param[out] stopped_early If given, a trial may stop at a point that
+     *        proves the instability (see checkStability_()), and this tells
+     *        whether one did.
      */
     template <class FlashFluidState, class ComponentVector>
     static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity,
                                     StageCache<FlashFluidState>* stage_cache = nullptr,
                                     const RootCoefficients* feed_coefficients = nullptr,
                                     const StabilityTrials* warm = nullptr,
-                                    StabilityTrials* ended = nullptr)
+                                    StabilityTrials* ended = nullptr,
+                                    bool* stopped_early = nullptr)
     {
         // The trial composition is evaluated on its candidate phase root. The
         // feed composition supplies the reference fugacities on the opposite
@@ -1612,6 +1641,9 @@ protected:
         const int liquid_newton_start = warm_start(1, liquid_trial_k);
         // Both trials evaluate the feed; with one real root they share it.
         FeedEvaluation<typename FlashFluidState::ValueType> feed;
+        // A trial point below the tangent plane of the feed decides the test.
+        bool vapour_trial_proves_instability = false;
+        bool liquid_trial_proves_instability = false;
 
         // Grow a vapour-like trial from a liquid reference state.
         if (verbosity == 3 || verbosity == 4) {
@@ -1630,7 +1662,8 @@ protected:
                         feed_on_root(oilPhaseIdx),
                         stage_cache,
                         &feed,
-                        vapour_newton_start);
+                        vapour_newton_start,
+                        stopped_early != nullptr ? &vapour_trial_proves_instability : nullptr);
         // A trial started at its stationary point of the cell's last test that
         // collapses onto the feed has lost that point; grown again from the
         // incoming ratios, as without the memory, it decides.
@@ -1639,10 +1672,12 @@ protected:
             checkStability_(fluid_state, vapour_trial_is_trivial, vapour_trial_k,
                             vapour_trial_composition, vapour_trial_sum, z,
                             /*is_vapour_trial=*/true, static_cast<int>(oilPhaseIdx), eosRegionIdx,
-                            verbosity, feed_on_root(oilPhaseIdx), stage_cache, &feed);
+                            verbosity, feed_on_root(oilPhaseIdx), stage_cache, &feed,
+                            stabilityNewtonStart,
+                            stopped_early != nullptr ? &vapour_trial_proves_instability : nullptr);
         }
-        const bool vapour_trial_finds_no_instability
-            = (vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial;
+        const bool vapour_trial_finds_no_instability = !vapour_trial_proves_instability
+            && ((vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial);
 
         // Grow a liquid-like trial from a vapour reference state.
         if (verbosity == 3 || verbosity == 4) {
@@ -1661,16 +1696,22 @@ protected:
                         feed_on_root(gasPhaseIdx),
                         stage_cache,
                         &feed,
-                        liquid_newton_start);
+                        liquid_newton_start,
+                        stopped_early != nullptr ? &liquid_trial_proves_instability : nullptr);
         if (liquid_trial_is_trivial && liquid_newton_start == warmStabilityNewtonStart) {
             liquid_trial_k = K;
             checkStability_(fluid_state, liquid_trial_is_trivial, liquid_trial_k,
                             liquid_trial_composition, liquid_trial_sum, z,
                             /*is_vapour_trial=*/false, static_cast<int>(gasPhaseIdx), eosRegionIdx,
-                            verbosity, feed_on_root(gasPhaseIdx), stage_cache, &feed);
+                            verbosity, feed_on_root(gasPhaseIdx), stage_cache, &feed,
+                            stabilityNewtonStart,
+                            stopped_early != nullptr ? &liquid_trial_proves_instability : nullptr);
         }
-        const bool liquid_trial_finds_no_instability
-            = (liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial;
+        const bool liquid_trial_finds_no_instability = !liquid_trial_proves_instability
+            && ((liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial);
+        if (stopped_early != nullptr) {
+            *stopped_early = vapour_trial_proves_instability || liquid_trial_proves_instability;
+        }
         if (ended != nullptr) {
             ended->stationary = {!vapour_trial_is_trivial, !liquid_trial_is_trivial};
             ended->sum = {Opm::getValue(vapour_trial_sum), Opm::getValue(liquid_trial_sum)};
@@ -1915,6 +1956,15 @@ protected:
      *        feed on that root, which the trial then does not evaluate.
      * \param newton_start The evaluation from which on second-order steps
      *        are taken, counting from one.
+     * \param[out] proven_unstable If given, set where the trial stops at an
+     *        evaluated point that proves the mixture unstable: at least
+     *        minShiftedStepDistance from the feed, \f$tm\f$ below
+     *        \f$-\epsilon\f$ and below the \f$tm\f$ of the feed itself on the
+     *        trial's root by as much (\f$\epsilon\f$ = earlyInstabilityMargin).
+     *        The trial descends on \f$tm\f$ from there, so it cannot collapse
+     *        onto the feed nor end at a stationary point with \f$S \le 1\f$;
+     *        \p K, \p trial_composition and \p trial_sum are then those of that
+     *        point. Not where a fugacity coefficient is clamped.
      */
     template <class FlashFluidState, class ComponentVector>
     static void checkStability_(const FlashFluidState& fluid_state,
@@ -1931,7 +1981,8 @@ protected:
                                     reference_coefficients = nullptr,
                                 StageCache<FlashFluidState>* stage_cache = nullptr,
                                 FeedEvaluation<typename FlashFluidState::ValueType>* feed = nullptr,
-                                const int newton_start = stabilityNewtonStart)
+                                const int newton_start = stabilityNewtonStart,
+                                bool* proven_unstable = nullptr)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
@@ -1972,6 +2023,9 @@ protected:
         // root. Flash first may have evaluated the feed on this root already.
         setPhaseMoleFractions_(trial_state, reference_phase_idx, z);
         ComponentVector reference_fugacities;
+        // The feed's cubic has one real root: the feed on the trial's root is
+        // the reference itself, with tm = 0.
+        bool reference_one_root = false;
         {
             std::array<FlashEval, numComponents> reference_fugacity_coefficients;
             if (reference_coefficients != nullptr) {
@@ -1983,10 +2037,14 @@ protected:
                 // The other trial evaluated the feed at this pressure, and its
                 // cubic has one real root: the root of either phase.
                 reference_fugacity_coefficients = feed->coefficients;
+                reference_one_root = true;
             } else {
                 trial_param_cache.updatePhase(trial_state, reference_phase_idx);
                 const FlashEval& reference_pressure = trial_state.pressure(reference_phase_idx);
                 const FlashEval& reference_volume = trial_param_cache.molarVolume(reference_phase_idx);
+                if (proven_unstable != nullptr) {
+                    reference_one_root = hasOneRealRoot_(trial_param_cache, reference_phase_idx);
+                }
                 if (feed != nullptr && feed->valid && feed->pressure == reference_pressure
                     && feed->molar_volume == reference_volume) {
                     reference_fugacity_coefficients = feed->coefficients;
@@ -2035,6 +2093,9 @@ protected:
         // substitution.
         bool newton_step = false;
         bool newton_rejected = false;
+        // tm of the feed itself on the trial's root, once a point may prove
+        // the instability.
+        Scalar trivial_tm = std::numeric_limits<Scalar>::quiet_NaN();
 
         // Grow the trial phase out of the mixture and find a stationary point
         // of the tangent-plane-distance function.
@@ -2090,8 +2151,9 @@ protected:
             const bool takes_newton_step = !newton_rejected && iteration + 1 >= newton_start;
             ComponentVector step(0.);
             FieldType tm = 1. - trial_sum;
-            if (extrapolated || takes_newton_step
-                || plain_steps + 3 >= stabilityAccelerationInterval) {
+            const bool tm_evaluated = extrapolated || takes_newton_step
+                || plain_steps + 3 >= stabilityAccelerationInterval;
+            if (tm_evaluated) {
                 for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                     if (!(Opm::getValue(z[compIdx]) > 0.)) {
                         continue;
@@ -2191,6 +2253,52 @@ protected:
                                                      : evaluated_K[compIdx] / growth[compIdx];
                     }
                     newton_step = true;
+                }
+            }
+
+            // The evaluated point lies below the tangent plane of the feed, and
+            // below the feed itself on the trial's root: the trial descends
+            // from there to a stationary point below the plane, so the point
+            // decides the test. The feed on the trial's root is evaluated in
+            // the trial's cache, which the next point updates again.
+            if (proven_unstable != nullptr && tm_evaluated && !escape_point
+                && Opm::getValue(tm) < -earlyInstabilityMargin
+                && trivialSolutionMeasure_(evaluated_K) >= minShiftedStepDistance) {
+                bool is_clamped = false;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    const Scalar phi = Opm::getValue(
+                        trial_state.fugacityCoefficient(trial_phase_idx, compIdx));
+                    is_clamped = is_clamped
+                        || !(phi > minFugacityCoefficient && phi < maxFugacityCoefficient);
+                }
+                if (!is_clamped && std::isnan(trivial_tm)) {
+                    trivial_tm = 0.;
+                    if (!reference_one_root) {
+                        setPhaseMoleFractions_(trial_state, trial_phase_idx, z);
+                        trial_param_cache.updatePhase(trial_state, trial_phase_idx);
+                        std::array<FlashEval, numComponents> feed_coefficients;
+                        CubicEOS::computeFugacityCoefficients(trial_state, trial_param_cache,
+                                                              trial_phase_idx, feed_coefficients);
+                        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                            const Scalar mole_fraction = Opm::getValue(z[compIdx]);
+                            if (mole_fraction > 0.) {
+                                trivial_tm += mole_fraction
+                                    * std::log(Opm::getValue(feed_coefficients[compIdx])
+                                               / Opm::getValue(trial_state.fugacityCoefficient(
+                                                   reference_phase_idx, compIdx)));
+                            }
+                        }
+                        if (!std::isfinite(trivial_tm)) {
+                            trivial_tm = -std::numeric_limits<Scalar>::infinity();
+                        }
+                    }
+                }
+                if (!is_clamped && Opm::getValue(tm) < trivial_tm - earlyInstabilityMargin) {
+                    OPM_FLASH_COUNT(stabilityEarlyExits);
+                    K = evaluated_K;
+                    isTrivial = false;
+                    *proven_unstable = true;
+                    return;
                 }
             }
 
