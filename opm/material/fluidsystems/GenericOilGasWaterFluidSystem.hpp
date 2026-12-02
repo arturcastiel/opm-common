@@ -36,6 +36,7 @@
 #include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
 #include <opm/material/eos/CubicEOSDerivatives.hpp>
+#include <opm/material/fluidsystems/PhasePropertyDerivatives.hpp>
 #include <opm/material/fluidsystems/blackoilpvt/WaterPvtMultiplexer.hpp>
 #include <opm/material/fluidsystems/BaseFluidSystem.hpp>
 #include <opm/material/fluidsystems/PTFlashParameterCache.hpp> // TODO: this is something else need to check
@@ -621,6 +622,110 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                 const LhsEval& p = decay<LhsEval>(fluidState.pressure(phaseIdx));
                 const LhsEval& T = decay<LhsEval>(fluidState.temperature(phaseIdx));
                 return waterPvt_->viscosity(paramCache.pvtRegionIndex(), T, p, LhsEval(0.0), LhsEval(0.0));
+            }
+        }
+
+        //! The properties phasePropertyDerivatives() gives, at these indices.
+        enum PhaseProperty {
+            correctedMolarVolumeIdx = 0, //!< the parameter cache's correctedMolarVolume()
+            compressFactorIdx = 1, //!< p V / (R T) of the cache's molarVolume()
+            densityIdx = 2, //!< density()
+            viscosityIdx = 3, //!< viscosity()
+            numPhaseProperties = 4
+        };
+
+        //! The values of the properties of phasePropertyDerivatives().
+        using PhasePropertyValues = std::array<Scalar, numPhaseProperties>;
+        //! Their derivatives: [property][j] in the mole fraction x_j of the
+        //! phase, [property][numComponents] in its pressure.
+        using PhasePropertySlopes
+            = std::array<std::array<Scalar, numComponents + 1>, numPhaseProperties>;
+
+        /*!
+         * \brief The properties of an oil or gas phase that a flash model takes
+         *        after the flash, on values, with their derivatives in the mole
+         *        fractions of the phase and in its pressure at a constant
+         *        temperature: see PhaseProperty.
+         *
+         * They are computed by the code generated from the equations of the
+         * cubic equation of state, the volume translation, density() and the
+         * LBC viscosity of viscosity() by bin/genCubicEOSDerivatives.py
+         * (PhasePropertyDerivatives.hpp), from the phase as \p paramCache
+         * holds it after updatePhase() on values. A caller with automatic
+         * derivatives assembles its own from these and the derivatives of the
+         * phase's mole fractions and pressure, instead of evaluating the
+         * equation of state and the viscosity with them.
+         *
+         * \return false where the generated code does not apply: no code for
+         *         this number of components, a mole fraction outside [0, 1],
+         *         the molar volume at its floor or the root not above the
+         *         covolume, a viscosity that is not positive. The caller then
+         *         evaluates the properties as before.
+         */
+        template <class FluidState>
+        static bool phasePropertyDerivatives(const FluidState& fluidState,
+                                             const ParameterCache<Scalar>& paramCache,
+                                             unsigned phaseIdx,
+                                             PhasePropertyValues& values,
+                                             PhasePropertySlopes& slopes)
+        {
+            if constexpr (!PhasePropertyDerivatives::available<numComponents>
+                          || !std::is_same_v<Scalar, double>) {
+                return false;
+            }
+            else {
+                assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
+                       || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
+                constexpr int n = numComponents;
+                const unsigned eosRegionIdx = paramCache.eosRegionIndex();
+                const Scalar T = scalarValue(fluidState.temperature(phaseIdx));
+                std::array<Scalar, n> x, b, s, M, vc, Tc, Mm, sqrtMm, pca, mys;
+                std::array<Scalar, n * n> a;
+                for (unsigned i = 0; i < n; ++i) {
+                    x[i] = scalarValue(fluidState.moleFraction(phaseIdx, i));
+                    // the mixing rule clamps a mole fraction to [0, 1]
+                    if (!(x[i] >= 0.0 && x[i] <= 1.0)) {
+                        return false;
+                    }
+                    b[i] = paramCache.Bi(phaseIdx, i);
+                    s[i] = volumeShift(i, eosRegionIdx);
+                    for (unsigned j = 0; j < n; ++j) {
+                        a[i * n + j] = paramCache.aCache(phaseIdx, i, j);
+                    }
+                    // the component constants as ViscosityModels::LBCWithMolarDensity() takes them
+                    M[i] = molarMass(i);
+                    vc[i] = criticalVolume(i, eosRegionIdx) / prefix::kilo;
+                    Tc[i] = criticalTemperature(i, eosRegionIdx);
+                    Mm[i] = molarMass(i) * prefix::kilo;
+                    sqrtMm[i] = std::sqrt(Mm[i]);
+                    pca[i] = criticalPressure(i, eosRegionIdx) / unit::atm;
+                    mys[i] = ViscosityModel::lowPressureViscosity(T, i, eosRegionIdx);
+                }
+                const Scalar p = scalarValue(fluidState.pressure(phaseIdx));
+                const Scalar Vm = paramCache.molarVolume(phaseIdx);
+                const Scalar B = paramCache.B(phaseIdx);
+                const Scalar R = Constants<Scalar>::R;
+                // the compressibility factor as CubicEOS computes it
+                const Scalar Z = p * Vm / (R * T);
+                if (!(Vm > CubicEOS::minMolarVolume) || !(Z > B)) {
+                    return false;
+                }
+                std::array<Scalar, numPhaseProperties * (n + 1)> slope;
+                PhasePropertyDerivatives::phaseProperties<n>(
+                    x.data(), a.data(), b.data(), s.data(), M.data(), vc.data(), Tc.data(),
+                    Mm.data(), sqrtMm.data(), pca.data(), mys.data(), lbcCoefficients().data(),
+                    paramCache.A(phaseIdx), B, Z, paramCache.m1(phaseIdx), paramCache.m2(phaseIdx),
+                    p, T, R, values.data(), slope.data());
+                // LBCWithMolarDensity() throws for a viscosity that is not positive
+                if (!(values[viscosityIdx] > 0.0)) {
+                    return false;
+                }
+                for (unsigned q = 0; q < numPhaseProperties; ++q) {
+                    for (unsigned j = 0; j <= n; ++j) {
+                        slopes[q][j] = slope[q * (n + 1) + j];
+                    }
+                }
+                return true;
             }
         }
 

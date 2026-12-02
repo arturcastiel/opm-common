@@ -134,6 +134,18 @@ public:
         return mu;
     }
 
+    // The Stiel-Thodos low-pressure viscosity of a component that
+    // LBCWithMolarDensity() takes, at a temperature without derivatives.
+    static Scalar lowPressureViscosity(const Scalar T,
+                                       const unsigned compIdx,
+                                       const unsigned eosRegionIdx)
+    {
+        const Scalar T_c = FluidSystem::criticalTemperature(compIdx, eosRegionIdx);
+        const Scalar Mm = FluidSystem::molarMass(compIdx) * prefix::kilo;
+        const Scalar p_ca = FluidSystem::criticalPressure(compIdx, eosRegionIdx) / unit::atm;
+        return componentLowPressureViscosity_(T, compIdx, T_c, Mm, p_ca);
+    }
+
     // Improved LBC model for CO2 rich mixtures. (Lansangan, Taylor, Smith & Kovarik - 1993)
     template <class FluidState, class LhsEval = typename FluidState::ValueType>
     static LhsEval LBCco2rich(const FluidState& fluidState,
