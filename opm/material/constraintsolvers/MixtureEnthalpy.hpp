@@ -78,8 +78,10 @@
 #include <opm/material/densead/Math.hpp>
 #include <opm/material/fluidstates/CompositionalFluidState.hpp>
 
+#include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 namespace Opm {
@@ -290,12 +292,13 @@ struct MixtureEnthalpy {
      *        on the cubic root of that phase, with the derivatives of the
      *        fluid state's value type carried through.
      *
-     * The residual part -R T^2 dS/dT, with S = sum_i w_i ln(phi_i), takes
-     * dS/dT as the central difference of S over departureTemperatureStep. AD
-     * carries first derivatives only, so dS/dT by AD in temperature, as in
+     * The residual part is -R T^2 dS/dT, with S = sum_i w_i ln(phi_i):
+     * exactDeparturePhaseEnthalpy() where it applies. Otherwise dS/dT is the
+     * central difference of S over departureTemperatureStep: AD carries
+     * first derivatives only, so dS/dT by AD in temperature, as in
      * phaseResidualEnthalpy, would drop the derivatives of the residual part
-     * in the state's own variables. The value is that of the model-switch
-     * phaseEnthalpy up to the error of the difference.
+     * in the state's own variables; the value is then that of the
+     * model-switch phaseEnthalpy up to the error of the difference.
      */
     template <class FluidState>
     static typename FluidState::ValueType
@@ -304,6 +307,9 @@ struct MixtureEnthalpy {
                            const CpTable<Scalar, numComponents>& cpTable,
                            const unsigned eosRegionIdx)
     {
+        if (auto exact = exactDeparturePhaseEnthalpy(fluidState, phaseIdx, cpTable, eosRegionIdx)) {
+            return *exact;
+        }
         const auto& T = fluidState.temperature(phaseIdx);
         FluidState above = fluidState;
         FluidState below = fluidState;
@@ -314,6 +320,52 @@ struct MixtureEnthalpy {
                         / (2.0 * departureTemperatureStep);
         return phaseEnthalpy(fluidState, phaseIdx, cpTable)
              - Constants<Scalar>::R * T * T * dSdT;
+    }
+
+    /*!
+     * \brief departurePhaseEnthalpy() with dS/dT exact, from a fluid system
+     *        with phaseTemperatureDerivatives(): it gives dS/dT and its
+     *        derivatives in the phase's mole fractions, pressure and
+     *        temperature (the code generated from the closed form of S), and
+     *        the derivatives of the state's value type follow by the chain
+     *        rule. Nothing where the fluid system has no such function or it
+     *        does not apply at the state.
+     */
+    template <class FluidState>
+    static std::optional<typename FluidState::ValueType>
+    exactDeparturePhaseEnthalpy(const FluidState& fluidState,
+                                const unsigned phaseIdx,
+                                const CpTable<Scalar, numComponents>& cpTable,
+                                const unsigned eosRegionIdx)
+    {
+        if constexpr (requires { typename FluidSystem::PhaseTemperatureDerivatives; }) {
+            typename FluidSystem::PhaseTemperatureDerivatives exact;
+            if (!phaseTemperatureDerivatives_(fluidState, phaseIdx, eosRegionIdx, exact)) {
+                return std::nullopt;
+            }
+            const auto& T = fluidState.temperature(phaseIdx);
+            auto dSdT = T;
+            if constexpr (std::is_floating_point_v<std::decay_t<decltype(T)>>) {
+                dSdT = exact.sumLnPhi;
+            }
+            else {
+                const auto& p = fluidState.pressure(phaseIdx);
+                dSdT.setValue(exact.sumLnPhi);
+                for (int k = 0; k < dSdT.size(); ++k) {
+                    Scalar d = exact.sumLnPhiSlopes[numComponents] * p.derivative(k)
+                             + exact.sumLnPhiSlopes[numComponents + 1] * T.derivative(k);
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        d += exact.sumLnPhiSlopes[compIdx]
+                             * fluidState.moleFraction(phaseIdx, compIdx).derivative(k);
+                    }
+                    dSdT.setDerivative(k, d);
+                }
+            }
+            return phaseEnthalpy(fluidState, phaseIdx, cpTable) - Constants<Scalar>::R * T * T * dSdT;
+        }
+        else {
+            return std::nullopt;
+        }
     }
 
     /*!
@@ -405,6 +457,30 @@ public:
     }
 
 private:
+
+    /*!
+     * \brief FluidSystem::phaseTemperatureDerivatives() of phase phaseIdx of
+     *        the fluid state, on its values: false where it does not apply.
+     */
+    template <class FluidState, class Derivatives>
+    static bool phaseTemperatureDerivatives_(const FluidState& fluidState,
+                                             const unsigned phaseIdx,
+                                             const unsigned eosRegionIdx,
+                                             Derivatives& derivatives)
+    {
+        CompositionalFluidState<Scalar, FluidSystem> values;
+        const Scalar p = Opm::getValue(fluidState.pressure(phaseIdx));
+        values.setPressure(FluidSystem::oilPhaseIdx, p);
+        values.setPressure(FluidSystem::gasPhaseIdx, p);
+        values.setTemperature(Opm::getValue(fluidState.temperature(phaseIdx)));
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            values.setMoleFraction(phaseIdx, compIdx,
+                                   Opm::getValue(fluidState.moleFraction(phaseIdx, compIdx)));
+        }
+        typename FluidSystem::template ParameterCache<Scalar> paramCache(eosRegionIdx);
+        paramCache.updatePhase(values, phaseIdx);
+        return FluidSystem::phaseTemperatureDerivatives(values, paramCache, phaseIdx, derivatives);
+    }
 
     /*!
      * \brief AD-typed copy of the composition of phase phaseIdx, stored as
