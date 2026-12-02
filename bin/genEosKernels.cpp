@@ -2,24 +2,26 @@
 //   - ln phi_i of a phase and its derivatives in the phase's mole fractions and pressure (CubicEOS), and
 //   - the phase properties the flash model takes after the flash (the translated molar volume, the compressibility
 //     factor, the density and the LBC viscosity) with the same derivatives,
-// by running OPM's own C++ once on DenseAd::Evaluation<Sym, n> (OpmTrace.hpp): the mixing rule
-// (CubicEOSParams::updateMix), the cubic's coefficients (CubicEOS::cubicCoefficients), the compressibility factor and
-// ln phi (CubicEOS), the volume translation (CubicEOSParams::translationFactor, PTFlashParameterCache's volume
-// shift), and the LBC correlation (ViscosityModels::LBCWithMolarDensity). Written here: only the order in which they
-// are called (as GenericOilGasWaterFluidSystem::density()/viscosity() and the flash model compose them) and the root
-// of the cubic: its value is an input (the flash solved it), its derivatives come from the implicit function theorem
-// on the cubic as CubicEOS writes it (the molar volume is seeded in a slot of its own and the residual's slots give
-// dV = -F_v / F_V). The pressure derivatives of the pure-component parameters are X / p: before tracing, the
-// generator checks on CubicEOSParams::updatePure() with automatic differentiation that they are proportional to the
-// pressure (checkPureProportionalToPressure()), and stops where they are not.
+// by running OPM's own C++ once on a symbolic number (OpmTrace.hpp): the mixing rule (CubicEOSParams::updateMix), the
+// cubic's coefficients (CubicEOS::cubicCoefficients), the compressibility factor and ln phi (CubicEOS), the volume
+// translation (CubicEOSParams::translationFactor, PTFlashParameterCache's volume shift) and the LBC correlation
+// (ViscosityModels::LBCWithMolarDensity). Every loop runs during the trace; every comparison the C++ makes becomes a
+// check of the generated code. The derivatives of the traced values come from the tracer (Opm::Trace::Derivatives:
+// forward mode with preaccumulation over operations read once). Written here: only the order of the calls (as
+// GenericOilGasWaterFluidSystem::density()/viscosity() and the flash model compose them) and the root of the cubic,
+// whose value is an input (the flash solved it) and whose derivatives come from the implicit function theorem on the
+// cubic as CubicEOS writes it, in one chain-rule step. The pure-component parameters are proportional to the
+// pressure: the generator checks it on CubicEOSParams::updatePure() with automatic differentiation
+// (checkPureProportionalToPressure()) and stops where it does not hold; their part of a pressure derivative then
+// follows from Euler's theorem (Opm::Trace::ScaleDerivatives), with no sum over them.
 //
 // Inputs of the generated functions: the phase's mole fractions x, the pure-component parameters A_ij (a, row-major)
-// and B_i (b) and the volume shifts s, the mixture parameters A, B and the molar volume Vm of the phase's root as the
-// parameter cache computes them on values, the pressure p and the temperature T; for the properties also the molar
-// masses M [kg/mol], critical temperatures Tc [K], pressures pc [Pa] and volumes vc [m3/kmol], the low-pressure
-// viscosities mys of the LBC correlation (they depend on T only; OPM computes and keeps them:
-// ViscosityModels::lowPressureViscosity()) and the LBC coefficients. A function returns false where the C++ would
-// take another path than the traced one (a mole fraction outside [0, 1], a non-positive viscosity, ...).
+// and B_i (b) and the volume shifts s, the mixture parameters A, B, m1 and m2 of the equation of state and the molar
+// volume Vm of the phase's root as the parameter cache computes them on values, the pressure p and the temperature
+// T; for the properties also the molar masses M [kg/mol], critical temperatures Tc [K], pressures pc [Pa] and volumes
+// vc [m3/kmol], the low-pressure viscosities mys of the LBC correlation (they depend on T only; OPM computes and keeps
+// them: ViscosityModels::lowPressureViscosity()) and the LBC coefficients. A function returns false where the C++
+// would take another path than the traced one (a mole fraction outside [0, 1], a non-positive viscosity, ...).
 //
 // Needs GCC (C++20) and OPM's headers, nothing else:
 //   g++ -std=c++20 -O1 -I<opm-common> -I<opm-common build> genEosKernels.cpp -o genEosKernels
@@ -646,13 +648,11 @@ static const char* header = R"(// -*- mode: C++; tab-width: 4; indent-tabs-mode:
  *
  * The code is OPM's own C++ (CubicEOSParams::updateMix(),
  * CubicEOS::cubicCoefficients(), CubicEOS::computeLogFugacityCoefficients(),
- * PTFlashParameterCache's volume translation, the density and viscosity of
+ * the volume translation, the density and viscosity of
  * GenericOilGasWaterFluidSystem with ViscosityModels::LBCWithMolarDensity())
- * run once on DenseAd::Evaluation of a symbolic number, with the root of
- * the cubic by the implicit function theorem: every derivative is DenseAd's,
- * the operations on derivatives that are zero are removed and identical
- * operations are shared. A function returns false where the C++ takes
- * another path than the traced one.
+ * run once on a symbolic number and differentiated by bin/genEosKernels
+ * (the root of the cubic by the implicit function theorem). A function
+ * returns false where the C++ takes another path than the traced one.
  *
  * lnPhi<N, withComposition, withPressure>() and phaseProperties<N>(): inputs
  * the mole fractions x of the phase, A_ij (a, row-major) and B_i (b) of its
