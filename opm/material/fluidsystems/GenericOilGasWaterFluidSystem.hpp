@@ -199,6 +199,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         // \Note: not totally sure when we should distinguish numMiscibleComponents and numComponents.
         // Possibly when with a dummy phase like water?
         static constexpr int numMiscibleComponents = NumComp;
+        //! The reference temperature of the rock energy of the thermal laws
+        //! (HEATCR) [K], the value of the black-oil fluid system. Energy
+        //! differences, and so the energy balance, do not depend on it.
+        static constexpr Scalar surfaceTemperature = 273.15 + 15.56;
         // TODO: phase location should be more general
         static constexpr int oilPhaseIdx = 0;
         static constexpr int gasPhaseIdx = 1;
