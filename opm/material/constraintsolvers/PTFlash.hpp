@@ -29,6 +29,7 @@
 #ifndef OPM_PT_FLASH_HPP
 #define OPM_PT_FLASH_HPP
 
+#include <opm/material/constraintsolvers/PTFlashCertificate.hpp>
 #include <opm/material/constraintsolvers/PTFlashMethod.hpp>
 #include <opm/material/constraintsolvers/RachfordRice.hpp>
 #include <opm/material/fluidmatrixinteractions/NullMaterial.hpp>
@@ -91,6 +92,9 @@ class PTFlash
     // trivial solution with all equilibrium ratios at one.
     static constexpr Scalar substitutionTolerance = 1e-10;
     static constexpr Scalar trivialSolutionTolerance = 1e-5;
+
+    //! The certified stability skip, where a simulator opened one for a cell.
+    using CertifiedSkip = PTFlashCertifiedSkip<Scalar, FluidSystem>;
 
 public:
     /*!
@@ -260,8 +264,23 @@ protected:
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
             }
-            phaseStabilityTest_(
-                is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx, verbosity);
+            // A cell whose last test left a certificate skips the test where the
+            // certificate shows the feed stable (PTFlashCertificate.hpp).
+            const typename CertifiedSkip::Check certificate(fluid_state, z_scalar, eosRegionIdx);
+            if (certificate.skip()) {
+                // what the test does for a stable feed
+                is_single_phase = true;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    fluid_state.setMoleFraction(gasPhaseIdx, compIdx, z_scalar[compIdx]);
+                    fluid_state.setMoleFraction(oilPhaseIdx, compIdx, z_scalar[compIdx]);
+                }
+            }
+            else {
+                typename CertifiedSkip::Trials trials;
+                phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
+                                    eosRegionIdx, verbosity, &trials);
+                certificate.record(is_single_phase, trials);
+            }
         }
         if (verbosity >= 1) {
             OpmLog::debug(fmt::format("Inputs after stability test are K = [{}], L = [{}], z = [{}], P = {}, and T = {}",
@@ -382,6 +401,7 @@ protected:
                 L_scalar = li_single_phase_label_(fluid_state, z_scalar, eosRegionIdx, verbosity);
             }
         }
+        CertifiedSkip::finish(is_single_phase && !is_negative_flash);
         fluid_state.setLvalue(L_scalar);
         return {is_single_phase, newton_jacobian};
     }
@@ -525,9 +545,11 @@ protected:
      * \param z The mixture composition.
      * \param eosRegionIdx The reservoir EOS region of the equation of state.
      * \param verbosity Level of debug logging.
+     * \param[out] trials If given, how the two trials ended.
      */
     template <class FlashFluidState, class ComponentVector>
-    static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity)
+    static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity,
+                                    typename CertifiedSkip::Trials* trials = nullptr)
     {
         bool liquid_trial_is_trivial, vapour_trial_is_trivial;
         ComponentVector liquid_trial_composition, vapour_trial_composition;
@@ -569,6 +591,10 @@ protected:
 
         // Neither trial phase found a negative tangent-plane distance.
         isStable = liquid_trial_finds_no_instability && vapour_trial_finds_no_instability;
+        if (trials != nullptr) {
+            *trials = {vapour_trial_is_trivial, liquid_trial_is_trivial,
+                       Opm::getValue(vapour_trial_sum), Opm::getValue(liquid_trial_sum)};
+        }
         if (isStable) {
             // A single phase has the feed composition under either phase label.
             for (int compIdx=0; compIdx<numComponents; ++compIdx){
