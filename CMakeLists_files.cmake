@@ -743,9 +743,12 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_phflash.cpp
   tests/material/test_phflash_bordered.cpp
   tests/material/test_phflash_phase_state.cpp
+  tests/material/test_ptflash_early_instability.cpp
+  tests/material/test_ptflash_feed_one_root.cpp
   tests/material/test_ptflash_jacobian_reuse.cpp
   tests/material/test_ptflash_newton_residual_scale.cpp
   tests/material/test_ptflash_pressure_derivatives.cpp
+  tests/material/test_ptflash_slow_trials.cpp
   tests/material/test_ptflash_ssi_newton_fallback.cpp
   tests/material/test_ptflash_trivial_root.cpp
   tests/material/test_rachford_rice.cpp
