@@ -199,10 +199,10 @@ BOOST_AUTO_TEST_CASE(SinglePhaseLiquidF1)
 // Low pressure / high temperature -> single-phase vapor (L = 0).
 // The single-phase L label comes from Li's correlation (PTFlash
 // li_single_phase_label_): liquid iff T < Tc_est = sum(Vc_i*Tc_i*z_i)/sum(Vc_i*z_i),
-// independent of pressure. For the equimolar C1/nC10 feed Tc_est = 558.24 K,
-// e.g. this fixture at 1 bar / 500 K is physically gaseous but still returns
-// the liquid label (L = 1). 600 K sits above the Li threshold and is
-// unambiguously vapor at 1 bar.
+// unless the equation of state has a single root on the vapour branch (see
+// SingleRootVapourBelowLiTemperature). For the equimolar C1/nC10 feed
+// Tc_est = 558.24 K. 600 K sits above the Li threshold and is unambiguously
+// vapor at 1 bar.
 BOOST_AUTO_TEST_CASE(SinglePhaseVaporF1)
 {
     FlashCase<numComponentsF1> testCase{"single-phase vapor F1", 1e5, 600., f1Z};
@@ -210,6 +210,28 @@ BOOST_AUTO_TEST_CASE(SinglePhaseVaporF1)
 
     const auto outcome = runFlash<FluidSystemF1, EvaluationF1>(testCase);
     checkExpectedPhase(testCase, outcome.summary);
+}
+
+// Below Li's pseudo-critical temperature, a single phase whose equation of
+// state has one root on the vapour branch (molar volume above sum(z_i*Vc_i)) is
+// vapour: this fixture at 1 bar / 500 K, and near-pure CO2 at 297.65 K below
+// the pressures where its cubic has three roots (Z = 0.54, 197 kg/m3). Li's
+// correlation alone labels both liquid. Near-pure CO2 above those pressures
+// has one root on the liquid branch (659 kg/m3) and stays liquid.
+BOOST_AUTO_TEST_CASE(SingleRootVapourBelowLiTemperature)
+{
+    FlashCase<numComponentsF1> gaseous{"single vapour root F1", 1e5, 500., f1Z};
+    gaseous.expected = ExpectedPhase::single_vapor;
+    checkExpectedPhase(gaseous, runFlash<FluidSystemF1, EvaluationF1>(gaseous).summary);
+
+    const std::array<double, numComponentsF2> nearPureCO2 = {0.99899999, 0.001, 1.e-8};
+    FlashCase<numComponentsF2> vapour{"near-pure CO2, vapour root F2", 60e5, 297.65, nearPureCO2};
+    vapour.expected = ExpectedPhase::single_vapor;
+    checkExpectedPhase(vapour, runFlash<FluidSystemF2, EvaluationF2>(vapour).summary);
+
+    FlashCase<numComponentsF2> liquid{"near-pure CO2, liquid root F2", 67e5, 297.65, nearPureCO2};
+    liquid.expected = ExpectedPhase::single_liquid;
+    checkExpectedPhase(liquid, runFlash<FluidSystemF2, EvaluationF2>(liquid).summary);
 }
 
 // A lean feed (10 % C1) at 1 bar is a single vapour from 447 to 549 K, where
