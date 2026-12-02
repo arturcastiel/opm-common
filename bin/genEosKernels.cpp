@@ -26,6 +26,7 @@
 // Needs GCC (C++20) and OPM's headers, nothing else:
 //   g++ -std=c++20 -O1 -I<opm-common> -I<opm-common build> genEosKernels.cpp -o genEosKernels
 //   genEosKernels <output header> [components, default 2,3,4,5,6,7,8,9,10]
+//   genEosKernels --check <committed header> <output header>   (the test eos_kernels_up_to_date: exit 1 where they differ)
 #include "config.h"
 
 #include "OpmTrace.hpp"
@@ -43,6 +44,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iterator>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -697,8 +699,20 @@ bool phaseProperties(const double* x, const double* a, const double* b, const do
 
 int main(int argc, char** argv)
 {
+    // --check <committed header> <output>: generate into output and compare it byte for byte with the committed
+    // header (the test eos_kernels_up_to_date)
+    std::string reference;
+    if (argc > 1 && std::string(argv[1]) == "--check") {
+        if (argc < 4) {
+            std::cerr << "usage: " << argv[0] << " --check <committed header> <output>\n";
+            return 2;
+        }
+        reference = argv[2];
+        argv += 2;
+        argc -= 2;
+    }
     if (argc < 2) {
-        std::cerr << "usage: " << argv[0] << " <output header> [components, e.g. 2,3,4,6]\n";
+        std::cerr << "usage: " << argv[0] << " [--check <committed header>] <output header> [components, e.g. 2,3,4,6]\n";
         return 2;
     }
     std::vector<int> components = {2, 3, 4, 5, 6, 7, 8, 9, 10};
@@ -712,6 +726,10 @@ int main(int argc, char** argv)
         }
     }
     std::ofstream out(argv[1]);
+    if (!out) {
+        std::cerr << "cannot write " << argv[1] << "\n";
+        return 1;
+    }
     out << header;
     for (int n : components) {
         switch (n) {
@@ -728,5 +746,20 @@ int main(int argc, char** argv)
         }
     }
     out << "\n} // namespace Opm::EosKernels\n\n#endif\n";
+    out.close();
+    if (!reference.empty()) {
+        const auto read = [](const std::string& path) {
+            std::ifstream file(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>());
+        };
+        const std::string generated = read(argv[1]);
+        const std::string committed = read(reference);
+        if (committed.empty() || generated != committed) {
+            std::cerr << reference << " is not what bin/genEosKernels generates from the C++ of this tree ("
+                      << argv[1] << "): regenerate it with genEosKernels " << reference << "\n";
+            return 1;
+        }
+        std::cerr << reference << " is up to date\n";
+    }
     return 0;
 }

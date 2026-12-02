@@ -29,6 +29,22 @@ if (Boost_UNIT_TEST_FRAMEWORK_FOUND)
   )
   list(APPEND EXTRA_TESTS ParserTests)
 
+  # The derivative kernels of the cubic equation of state are generated from the
+  # C++ by bin/genEosKernels.cpp: generate them again from this tree and compare
+  # them byte for byte with the committed header.
+  opm_add_test(eos_kernels_up_to_date
+    EXE_TARGET
+      genEosKernels
+    SOURCES
+      bin/genEosKernels.cpp
+    LIBRARIES
+      opmcommon
+    TEST_ARGS
+      --check ${PROJECT_SOURCE_DIR}/opm/material/eos/EosKernels.hpp
+      ${PROJECT_BINARY_DIR}/EosKernels-regenerated.hpp
+  )
+  list(APPEND EXTRA_TESTS genEosKernels)
+
   opm_add_test(ParserIncludeTests
     SOURCES
       tests/parser/ParserIncludeTests.cpp
