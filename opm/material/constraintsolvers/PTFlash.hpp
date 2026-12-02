@@ -53,6 +53,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -484,9 +485,29 @@ protected:
         // Get temperature
         const auto& T = fluid_state.temperature(0);
 
+        // grav9 diagnosis (not for merging): with GRAV9_LABEL=vol, a single phase whose
+        // equation of state has one root is liquid only below Tc_est and below the
+        // pseudo-critical volume sum z_i Vc_i; three roots keep Li's label.
+        static const bool volumeLabel = std::getenv("GRAV9_LABEL") != nullptr;
+        bool liquidByVolume = true;
+        if (volumeLabel) {
+            using ParamCache = typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
+            ParamCache param_cache(eosRegionIdx);
+            param_cache.updatePhase(fluid_state, oilPhaseIdx);
+            const Scalar Vo = Opm::getValue(param_cache.molarVolume(oilPhaseIdx));
+            param_cache.updatePhase(fluid_state, gasPhaseIdx);
+            const Scalar Vg = Opm::getValue(param_cache.molarVolume(gasPhaseIdx));
+            if (Vo == Vg) {
+                Scalar Vc = 0;
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    Vc += Opm::getValue(z[compIdx]) * FluidSystem::criticalVolume(compIdx, eosRegionIdx) * 1.e-3;
+                }
+                liquidByVolume = Vo < Vc;
+            }
+        }
         // If temperature is below estimated critical temperature --> phase = liquid; else vapor
         typename Vector::field_type L;
-        if (T < Tc_est) {
+        if (T < Tc_est && liquidByVolume) {
             // Liquid
             L = 1.0;
 
