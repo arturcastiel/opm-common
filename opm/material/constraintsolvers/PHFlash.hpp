@@ -38,10 +38,13 @@
  *
  *   1. With the built-in eos_departure model, a phase split carried by the
  *      incoming state and the temperature are solved for together by
- *      Newton's method, without an isothermal flash.
+ *      Newton's method, without an isothermal flash. A state that carries
+ *      no split starts from its overall composition as one phase; an
+ *      isothermal flash at that solution runs the stability test, and a
+ *      split it finds starts the iteration again.
  *   2. A safeguarded Newton iteration on T from the incoming temperature.
  *   3. A bracket search, refined by false position.
- *
+ * *
  * See PHFlash::solve() for the stages and their derivatives.
  *
  * Contract notes:
@@ -152,6 +155,24 @@ struct PHFlashConfig {
     //! the bracket search alone reads only the pressure and the overall
     //! composition of the incoming state.
     bool newtonStart = true;
+    //! Run the combined Newton stage (stage 1 of PHFlash::solve()). Off,
+    //! the Newton stage on T alone precedes the bracket search.
+    bool combinedNewton = true;
+    //! Start the combined Newton stage also from a state that carries
+    //! neither a phase split nor a single-phase label (L outside [0, 1], as
+    //! for a cold start of the isothermal flash): from the overall
+    //! composition as one phase, as for a single-phase label.
+    bool coldStart = true;
+    //! Form the Jacobian of the combined Newton stage from the analytic
+    //! composition derivatives of the fluid system's fugacity coefficients
+    //! (where it gives them) and temperature-seeded evaluations, instead of
+    //! by AD in all its unknowns. The equations are the same.
+    bool analyticSplit = true;
+    //! Evaluate the enthalpy of one phase and its temperature derivative in
+    //! the Newton iteration on one phase from temperature-seeded
+    //! evaluations (three updates of a phase instead of six); the same
+    //! residual.
+    bool seededOnePhase = true;
 };
 
 /*!
@@ -186,15 +207,20 @@ struct PHFlash {
      * state flashed there meets cfg.enthalpyTolerance. Each stage falls back
      * to the next if it does not converge or if its solution is not accepted.
      *
-     *   1. With cfg.newtonStart and the built-in eos_departure model, Newton's
-     *      method from the incoming phase split (fromIncomingSplit()): on the
-     *      split and T together for two phases, on T with the enthalpy of the
-     *      phase for one, without an isothermal flash. The two-phase Jacobian
-     *      is by AD, with the temperature derivative of the residual enthalpy
-     *      as a central difference (MixtureEnthalpy::departurePhaseEnthalpy);
-     *      the single-phase slope is taken as in stage 2. Where the flash at
-     *      the solution does not confirm it, the stage runs once more from
-     *      the state that flash left.
+     *   1. With cfg.newtonStart, cfg.combinedNewton and the built-in
+     *      eos_departure model, Newton's method from the incoming phase split
+     *      (fromIncomingSplit()): on the split and T together for two phases
+     *      (splitNewton()), on T with the enthalpy of the phase for one,
+     *      without an isothermal flash. With cfg.coldStart a state without a
+     *      split or label starts as one phase. The two-phase Jacobian is
+     *      analytic where the fluid system gives the composition derivatives
+     *      of its fugacity coefficients (cfg.analyticSplit, assembleSplit()),
+     *      else by AD with the temperature derivative of the residual
+     *      enthalpy as a central difference
+     *      (MixtureEnthalpy::departurePhaseEnthalpy). A solution is accepted
+     *      where the flash there meets the enthalpy tolerance and finds the
+     *      phase state the stage solved for; otherwise the stage runs again
+     *      from the state that flash left, up to maxSplitAttempts times.
      *   2. With cfg.newtonStart and the built-in provider, or a replacement
      *      that declares newtonStage, a safeguarded Newton iteration on T
      *      from the incoming temperature (newton()), one isothermal flash per
@@ -367,9 +393,10 @@ struct PHFlash {
         // split on to that flash (see WarmStart). Where that flash does not
         // confirm it, the stage runs once more, from the state that flash left.
         if constexpr (builtInProvider) {
-            if (cfg.newtonStart && cfg.model == EnthalpyModel::eos_departure) {
+            if (cfg.newtonStart && cfg.combinedNewton
+                && cfg.model == EnthalpyModel::eos_departure) {
                 Scalar from = start;
-                for (int attempt = 0; attempt < 2; ++attempt) {
+                for (int attempt = 0; attempt < maxSplitAttempts; ++attempt) {
                     const auto solution = fromIncomingSplit(fluidState, from, hSpec, tLo, tHi,
                                                             cfg, ptTolerance, eosRegionIdx,
                                                             verbosity);
@@ -612,6 +639,15 @@ private:
     //! Limit on the iterations of the combined Newton stage. From a nearby
     //! split it converges in a few; one that needs more hands over.
     static constexpr int maxSplitIterations = 20;
+
+    //! Limit on the runs of the combined Newton stage, each from the state
+    //! the flash at the solution of the run before left. From a cold start:
+    //! one phase, then the split the flash found there, then one phase
+    //! again where that split ends outside the two-phase region.
+    static constexpr int maxSplitAttempts = 3;
+
+    //! A combined Newton step damped below this fraction has stalled.
+    static constexpr Scalar stalledStep = 1e-8;
 
     //! Below this sum_i ln(y_i/x_i)^2 the two phases count as one, as in
     //! PTFlash.
@@ -961,11 +997,20 @@ private:
         // WarmStart); the first takes one from an earlier stage, if any.
         bool reuseSplit = true;
         Scalar stepLimit = maxNewtonStep;
+        // |r| of the last two trials: a residual that two Newton steps inside
+        // the bracket have not halved sits next to a jump of H(T) (the stable
+        // cubic root of one phase switches there), where Newton's steps only
+        // creep toward the jump.
+        std::array<Scalar, 2> previousResiduals{std::numeric_limits<Scalar>::infinity(),
+                                                std::numeric_limits<Scalar>::infinity()};
         for (int iteration = 0; iteration < cfg.maxIterations; ++iteration) {
             const auto sloped = evaluate(t, reuseSplit);
             if (!sloped) {
                 return {std::nullopt, bracket()};
             }
+            const bool creeping = std::abs(sloped->trial.residual)
+                                  > Scalar(0.5) * previousResiduals[1];
+            previousResiduals = {std::abs(sloped->trial.residual), previousResiduals[0]};
             const Trial& trial = sloped->trial;
             if (trial.residual == 0.0) {
                 return {t, bracket()};
@@ -1004,7 +1049,7 @@ private:
 
             Scalar next = t + step;
             bool limited = false;
-            if (!(next > lower && next < upper)) {
+            if (!(next > lower && next < upper) || (creeping && below && above)) {
                 if (below && above) {
                     next = Scalar(0.5) * (lower + upper);
                 }
@@ -1075,7 +1120,14 @@ private:
 
         std::optional<Scalar> temperature;
         std::optional<SplitSolution> twoPhase;
-        if (L == 0.0 || L == 1.0) {
+        if (cfg.coldStart && !(L >= 0.0 && L <= 1.0)) {
+            // A cold start carries no information on the phases: the
+            // iteration starts from the overall composition as one phase, as
+            // for a single-phase label, and the flash at its solution runs
+            // its stability test.
+            temperature = singlePhaseNewton(fluidState, start, hSpec, tLo, tHi, cfg, eosRegionIdx);
+        }
+        else if (L == 0.0 || L == 1.0) {
             // PTFlash leaves both phases of a single-phase state at the
             // overall composition. A state that carries the label alone, with
             // no phase compositions, starts from z as well: the iteration
@@ -1191,6 +1243,10 @@ private:
         // The composition carries no derivatives, so the slope along the
         // (empty) flash tangent is dH/dT at fixed composition.
         auto evaluate = [&](const Scalar T, bool /*reuseSplit*/) -> std::optional<SlopedTrial> {
+            OPM_FLASH_COUNT(phSinglePhaseIterations);
+            if (cfg.seededOnePhase) {
+                return onePhaseTrial(state, T, hSpec, cfg, eosRegionIdx);
+            }
             state.setTemperature(SearchEval(T));
             try {
                 const Scalar r = getValue(EnthalpyCalc::mixtureEnthalpy(
@@ -1222,6 +1278,274 @@ private:
         return measure < coincidentPhases;
     }
 
+    //! Whether the fluid system gives the fugacity coefficients of a phase
+    //! with the composition derivatives of their logarithms on values, as
+    //! PTFlash's analytic Newton uses them.
+    static constexpr bool analyticFugacityDerivatives
+        = requires(const CompositionalFluidState<Scalar, FluidSystem>& fluidState,
+                   const typename FluidSystem::template ParameterCache<Scalar>& paramCache,
+                   std::array<Scalar, numComponents>& coefficients,
+                   std::array<std::array<Scalar, numComponents>, numComponents>* derivatives) {
+              FluidSystem::fugacityCoefficientsAndDerivatives(fluidState, paramCache, 0u,
+                                                              coefficients, derivatives);
+          };
+
+    //! Temperature step [K] of the one-sided difference of d/dT sum_i w_i
+    //! ln(phi_i) that gives the residual heat capacity of a phase. It enters
+    //! the Jacobian only: the residuals do not depend on it.
+    static constexpr Scalar heatCapacityStep = 1e-3;
+
+    //! The state of the temperature-seeded evaluations: temperature is the
+    //! one AD variable (as SearchState).
+    using SeededState = CompositionalFluidState<SearchEval, FluidSystem>;
+
+    //! A phase of composition w at (p, T): its fugacity coefficients (as the
+    //! fluid system gives them), d ln(phi_i)/dw_j and d ln(phi_i)/dT, and its
+    //! molar enthalpy h and heat capacity cp at fixed composition under the
+    //! eos_departure model, on the cubic root of the phase.
+    struct PhaseTerms
+    {
+        std::array<Scalar, numComponents> phi{};
+        std::array<std::array<Scalar, numComponents>, numComponents> dLnPhi{};
+        std::array<Scalar, numComponents> dLnPhiDT{};
+        //! d ln(Z - B)/dT: d S / d w_j = ln(phi_j) + ln(Z - B) for the
+        //! closed form S of the cubic, so the residual enthalpy has
+        //! d h / d w_j = h_j^ig - R T^2 (d ln(phi_j)/dT + d ln(Z - B)/dT).
+        Scalar dLnZBDT = 0.0;
+        Scalar enthalpy = 0.0;
+        Scalar heatCapacity = 0.0;
+    };
+
+    /*!
+     * \brief PhaseTerms of phase phaseIdx with composition w at T and the
+     *        phase pressures of fluidState.
+     *
+     * Three updates of the phase: on values, with the analytic composition
+     * derivatives of the fluid system; with temperature as the one AD
+     * variable, for d ln(phi_i)/dT and the residual enthalpy -R T^2 dS/dT
+     * (S = sum_i w_i ln(phi_i) in MixtureEnthalpy's closed form, so h is the
+     * enthalpy mixtureEnthalpy() gives the phase); and once more 1 mK higher
+     * for the residual heat capacity.
+     */
+    template <class FluidState>
+    static void phaseTerms(const FluidState& fluidState,
+                           const unsigned phaseIdx,
+                           const std::array<Scalar, numComponents>& w,
+                           const Scalar T,
+                           const Config& cfg,
+                           const unsigned eosRegionIdx,
+                           PhaseTerms& terms,
+                           const bool centralHeatCapacity = false)
+    {
+        using BuiltIn = MixtureEnthalpy<Scalar, FluidSystem>;
+        constexpr Scalar R = Constants<Scalar>::R;
+        const Scalar pOil = getValue(fluidState.pressure(FluidSystem::oilPhaseIdx));
+        const Scalar pGas = getValue(fluidState.pressure(FluidSystem::gasPhaseIdx));
+
+        ScalarState values;
+        values.setPressure(FluidSystem::oilPhaseIdx, pOil);
+        values.setPressure(FluidSystem::gasPhaseIdx, pGas);
+        values.setTemperature(T);
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            values.setMoleFraction(phaseIdx, compIdx, w[compIdx]);
+        }
+        typename FluidSystem::template ParameterCache<Scalar> valueCache(eosRegionIdx);
+        valueCache.updatePhase(values, phaseIdx);
+        FluidSystem::fugacityCoefficientsAndDerivatives(values, valueCache, phaseIdx, terms.phi,
+                                                        &terms.dLnPhi);
+
+        auto seeded = [&](const Scalar t) {
+            SeededState state;
+            state.setPressure(FluidSystem::oilPhaseIdx, pOil);
+            state.setPressure(FluidSystem::gasPhaseIdx, pGas);
+            state.setTemperature(SearchEval::createVariable(t, 0));
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                state.setMoleFraction(phaseIdx, compIdx, w[compIdx]);
+            }
+            return state;
+        };
+        const SeededState atT = seeded(T);
+        typename FluidSystem::template ParameterCache<SearchEval> cache(eosRegionIdx);
+        const SearchEval sum = BuiltIn::phaseSumLnPhi(atT, cache, phaseIdx);
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const SearchEval phi = FluidSystem::fugacityCoefficient(atT, cache, phaseIdx, compIdx);
+            terms.dLnPhiDT[compIdx] = phi.derivative(0) / phi.value();
+        }
+        {
+            const SearchEval Z = atT.pressure(phaseIdx) * cache.molarVolume(phaseIdx)
+                               / (R * atT.temperature(phaseIdx));
+            terms.dLnZBDT = log(Z - cache.B(phaseIdx)).derivative(0);
+        }
+        const SeededState above = seeded(T + heatCapacityStep);
+        typename FluidSystem::template ParameterCache<SearchEval> cacheAbove(eosRegionIdx);
+        const Scalar slopeAbove = BuiltIn::phaseSumLnPhi(above, cacheAbove, phaseIdx).derivative(0);
+
+        const Scalar slope = sum.derivative(0);
+        Scalar curvature = (slopeAbove - slope) / heatCapacityStep;
+        if (centralHeatCapacity) {
+            const SeededState below = seeded(T - heatCapacityStep);
+            typename FluidSystem::template ParameterCache<SearchEval> cacheBelow(eosRegionIdx);
+            const Scalar slopeBelow
+                = BuiltIn::phaseSumLnPhi(below, cacheBelow, phaseIdx).derivative(0);
+            curvature = (slopeAbove - slopeBelow) / (2.0 * heatCapacityStep);
+        }
+        terms.enthalpy = -R * T * T * slope;
+        terms.heatCapacity = -R * (2.0 * T * slope + T * T * curvature);
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            terms.enthalpy += w[compIdx] * cfg.cpTable[compIdx].enthalpyIntegral(T);
+            terms.heatCapacity += w[compIdx] * cfg.cpTable[compIdx].heatCapacity(T);
+        }
+    }
+
+    /*!
+     * \brief r = H(T) - hSpec of the overall composition of state as one
+     *        phase on its stable cubic root, as mixtureEnthalpy() takes it
+     *        for a single-phase state, with dH/dT at fixed composition.
+     *
+     * Both roots are evaluated once with temperature as the one AD variable,
+     * and the stable one once more 1 mK higher for the residual heat
+     * capacity: three updates of a phase, where the enthalpy and a central
+     * difference of it take six.
+     *
+     * \return the trial, or nothing where it cannot be evaluated
+     */
+    static std::optional<SlopedTrial> onePhaseTrial(const SearchState& state,
+                                                    const Scalar T,
+                                                    const Scalar hSpec,
+                                                    const Config& cfg,
+                                                    const unsigned eosRegionIdx)
+    {
+        using BuiltIn = MixtureEnthalpy<Scalar, FluidSystem>;
+        constexpr Scalar R = Constants<Scalar>::R;
+        constexpr auto oilPhaseIdx = FluidSystem::oilPhaseIdx;
+        constexpr auto gasPhaseIdx = FluidSystem::gasPhaseIdx;
+        try {
+            auto seeded = [&](const Scalar t) {
+                SeededState s;
+                s.setPressure(oilPhaseIdx, state.pressure(oilPhaseIdx).value());
+                s.setPressure(gasPhaseIdx, state.pressure(gasPhaseIdx).value());
+                s.setTemperature(SearchEval::createVariable(t, 0));
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    const Scalar z = state.moleFraction(compIdx).value();
+                    s.setMoleFraction(oilPhaseIdx, compIdx, z);
+                    s.setMoleFraction(gasPhaseIdx, compIdx, z);
+                }
+                return s;
+            };
+            const SeededState atT = seeded(T);
+            typename FluidSystem::template ParameterCache<SearchEval> cache(eosRegionIdx);
+            const SearchEval onLiquidRoot = BuiltIn::phaseSumLnPhi(atT, cache, oilPhaseIdx);
+            const SearchEval onVapourRoot = BuiltIn::phaseSumLnPhi(atT, cache, gasPhaseIdx);
+            const bool liquidRoot = onLiquidRoot.value() <= onVapourRoot.value();
+            const Scalar slope = (liquidRoot ? onLiquidRoot : onVapourRoot).derivative(0);
+            const SeededState above = seeded(T + heatCapacityStep);
+            typename FluidSystem::template ParameterCache<SearchEval> cacheAbove(eosRegionIdx);
+            const Scalar slopeAbove
+                = BuiltIn::phaseSumLnPhi(above, cacheAbove, liquidRoot ? oilPhaseIdx : gasPhaseIdx)
+                      .derivative(0);
+            Scalar h = -R * T * T * slope;
+            Scalar cp = -R * (2.0 * T * slope + T * T * (slopeAbove - slope) / heatCapacityStep);
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Scalar z = state.moleFraction(compIdx).value();
+                h += z * cfg.cpTable[compIdx].enthalpyIntegral(T);
+                cp += z * cfg.cpTable[compIdx].heatCapacity(T);
+            }
+            const Scalar r = h - hSpec;
+            if (!std::isfinite(r)) {
+                return std::nullopt;
+            }
+            return SlopedTrial{Trial{T, r},
+                               std::isfinite(cp) ? std::optional<Scalar>(cp) : std::nullopt};
+        }
+        catch (const std::runtime_error&) {
+            return std::nullopt;
+        }
+        catch (const Dune::FMatrixError&) {
+            return std::nullopt;
+        }
+    }
+
+    /*!
+     * \brief The Jacobian and residual of the combined Newton iteration at
+     *        (x, y, L, T), as splitNewton() forms them by AD, from the
+     *        analytic composition derivatives of the fugacity coefficients
+     *        and temperature-seeded evaluations (phaseTerms()).
+     *
+     * The residuals are the same equations. In the enthalpy row,
+     * d h / d w_j = h_j^ig - R T^2 (d ln(phi_j)/dT + d ln(Z - B)/dT) (see
+     * PhaseTerms), with the fugacity coefficients as the fluid system limits
+     * them; the residual heat capacity is a one-sided difference. Both enter
+     * the Jacobian only: the residual decides convergence.
+     */
+    template <class FluidState, class Matrix, class Vector>
+    static void assembleSplit(const FluidState& fluidState,
+                              const std::array<Scalar, numComponents>& z,
+                              const std::array<Scalar, numComponents>& x,
+                              const std::array<Scalar, numComponents>& y,
+                              const Scalar L,
+                              const Scalar T,
+                              const Scalar hSpec,
+                              const Config& cfg,
+                              const unsigned eosRegionIdx,
+                              Matrix& jacobian,
+                              Vector& residual,
+                              const bool centralHeatCapacity = false)
+    {
+        constexpr int liquidFractionIdx = 2 * numComponents;
+        constexpr int temperatureIdx = 2 * numComponents + 1;
+        constexpr Scalar R = Constants<Scalar>::R;
+        const Scalar pOil = getValue(fluidState.pressure(FluidSystem::oilPhaseIdx));
+        const Scalar pGas = getValue(fluidState.pressure(FluidSystem::gasPhaseIdx));
+        const Scalar gasScale = pGas / pOil;
+
+        PhaseTerms liquid;
+        PhaseTerms vapour;
+        phaseTerms(fluidState, FluidSystem::oilPhaseIdx, x, T, cfg, eosRegionIdx, liquid,
+                   centralHeatCapacity);
+        phaseTerms(fluidState, FluidSystem::gasPhaseIdx, y, T, cfg, eosRegionIdx, vapour,
+                   centralHeatCapacity);
+
+        jacobian = 0.0;
+        Scalar sumX = 0.0;
+        Scalar sumY = 0.0;
+        for (int i = 0; i < numComponents; ++i) {
+            const int balance = i;
+            residual[balance] = L * x[i] + (1.0 - L) * y[i] - z[i];
+            jacobian[balance][i] = L;
+            jacobian[balance][numComponents + i] = 1.0 - L;
+            jacobian[balance][liquidFractionIdx] = x[i] - y[i];
+
+            const int fugacity = numComponents + i;
+            residual[fugacity] = x[i] * liquid.phi[i] - gasScale * y[i] * vapour.phi[i];
+            for (int j = 0; j < numComponents; ++j) {
+                jacobian[fugacity][j]
+                    = liquid.phi[i] * ((i == j ? 1.0 : 0.0) + x[i] * liquid.dLnPhi[i][j]);
+                jacobian[fugacity][numComponents + j]
+                    = -gasScale * vapour.phi[i] * ((i == j ? 1.0 : 0.0) + y[i] * vapour.dLnPhi[i][j]);
+            }
+            jacobian[fugacity][temperatureIdx]
+                = x[i] * liquid.phi[i] * liquid.dLnPhiDT[i]
+                - gasScale * y[i] * vapour.phi[i] * vapour.dLnPhiDT[i];
+
+            jacobian[liquidFractionIdx][i] = 1.0;
+            jacobian[liquidFractionIdx][numComponents + i] = -1.0;
+            sumX += x[i];
+            sumY += y[i];
+
+            jacobian[temperatureIdx][i]
+                = L * (cfg.cpTable[i].enthalpyIntegral(T)
+                       - R * T * T * (liquid.dLnPhiDT[i] + liquid.dLnZBDT));
+            jacobian[temperatureIdx][numComponents + i]
+                = (1.0 - L) * (cfg.cpTable[i].enthalpyIntegral(T)
+                               - R * T * T * (vapour.dLnPhiDT[i] + vapour.dLnZBDT));
+        }
+        residual[liquidFractionIdx] = sumX - sumY;
+        residual[temperatureIdx] = L * liquid.enthalpy + (1.0 - L) * vapour.enthalpy - hSpec;
+        jacobian[temperatureIdx][liquidFractionIdx] = liquid.enthalpy - vapour.enthalpy;
+        jacobian[temperatureIdx][temperatureIdx]
+            = L * liquid.heatCapacity + (1.0 - L) * vapour.heatCapacity;
+    }
+
     /*!
      * \brief Combined Newton iteration on the phase split and the
      *        temperature, from the two-phase split (x, y, L) at T.
@@ -1244,16 +1568,44 @@ private:
      */
     template <class FluidState>
     static std::optional<SplitSolution> splitNewton(const FluidState& fluidState,
-                                                    std::array<Scalar, numComponents> x,
-                                                    std::array<Scalar, numComponents> y,
-                                                    Scalar L,
-                                                    Scalar T,
+                                                    const std::array<Scalar, numComponents>& x,
+                                                    const std::array<Scalar, numComponents>& y,
+                                                    const Scalar L,
+                                                    const Scalar T,
                                                     const Scalar hSpec,
                                                     const Scalar tLo,
                                                     const Scalar tHi,
                                                     const Config& cfg,
                                                     const Scalar ptTolerance,
                                                     const unsigned eosRegionIdx)
+    {
+        // The analytic Jacobian first; where its iteration does not converge
+        // (near a critical point the two can take different paths), the AD
+        // one from the same start.
+        if (analyticFugacityDerivatives && cfg.analyticSplit) {
+            if (auto solution = splitNewtonWith(fluidState, x, y, L, T, hSpec, tLo, tHi, cfg,
+                                                ptTolerance, eosRegionIdx, true)) {
+                return solution;
+            }
+        }
+        return splitNewtonWith(fluidState, x, y, L, T, hSpec, tLo, tHi, cfg, ptTolerance,
+                               eosRegionIdx, false);
+    }
+
+    //! splitNewton() with the analytic Jacobian (assembleSplit()) or by AD.
+    template <class FluidState>
+    static std::optional<SplitSolution> splitNewtonWith(const FluidState& fluidState,
+                                                        std::array<Scalar, numComponents> x,
+                                                        std::array<Scalar, numComponents> y,
+                                                        Scalar L,
+                                                        Scalar T,
+                                                        const Scalar hSpec,
+                                                        const Scalar tLo,
+                                                        const Scalar tHi,
+                                                        const Config& cfg,
+                                                        const Scalar ptTolerance,
+                                                        const unsigned eosRegionIdx,
+                                                        const bool analytic)
     {
         constexpr int liquidFractionIdx = 2 * numComponents;
         constexpr int temperatureIdx = 2 * numComponents + 1;
@@ -1280,11 +1632,27 @@ private:
                 jacobian[row][col] = equation.derivative(col);
             }
         };
-
         for (int iteration = 0; iteration < maxSplitIterations; ++iteration) {
+            OPM_FLASH_COUNT(phSplitIterations);
             if (!(T >= tLo && T <= tHi)) {
                 return std::nullopt;
             }
+            if (analytic) {
+                if constexpr (analyticFugacityDerivatives) {
+                    try {
+                        assembleSplit(fluidState, z, x, y, L, T, hSpec, cfg, eosRegionIdx,
+                                      jacobian, residual);
+                        jacobian.solve(step, residual);
+                    }
+                    catch (const std::runtime_error&) {
+                        return std::nullopt;
+                    }
+                    catch (const Dune::FMatrixError&) {
+                        return std::nullopt;
+                    }
+                }
+            }
+            else {
             state.setTemperature(SplitEval::createVariable(T, temperatureIdx));
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 state.setMoleFraction(oilPhaseIdx, compIdx,
@@ -1333,6 +1701,7 @@ private:
             catch (const Dune::FMatrixError&) {
                 return std::nullopt;
             }
+            }
             const auto isFinite = [](const Scalar v) { return std::isfinite(v); };
             if (!std::ranges::all_of(step, isFinite)) {
                 return std::nullopt;
@@ -1357,8 +1726,18 @@ private:
                 return solution;
             }
 
+            // A component absent from the feed stays absent from both phases
+            // (a start from a saturation state carries such components): its
+            // step, zero up to round-off, neither limits the others nor moves
+            // it.
+            const auto absent = [&](const int compIdx) {
+                return z[compIdx] == 0.0 && x[compIdx] == 0.0 && y[compIdx] == 0.0;
+            };
             Scalar alpha = 1.0;
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (absent(compIdx)) {
+                    continue;
+                }
                 if (x[compIdx] - step[compIdx] <= 0.0) {
                     alpha = std::min(alpha, Scalar(0.9) * x[compIdx] / step[compIdx]);
                 }
@@ -1368,7 +1747,15 @@ private:
                 }
             }
             alpha = std::min(alpha, maxNewtonStep / std::abs(step[temperatureIdx]));
+            if (!(alpha > stalledStep)) {
+                // A step damped to nothing leaves the iterate where it is, and
+                // the next step would be the same.
+                return std::nullopt;
+            }
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (absent(compIdx)) {
+                    continue;
+                }
                 x[compIdx] -= alpha * step[compIdx];
                 y[compIdx] -= alpha * step[numComponents + compIdx];
             }
