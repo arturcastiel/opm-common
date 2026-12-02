@@ -639,8 +639,10 @@ protected:
             setPhaseMoleFractions_(fluid_state, gasPhaseIdx, z_scalar);
             setPhaseMoleFractions_(fluid_state, oilPhaseIdx, z_scalar);
             if (!is_negative_flash) {
-                // Cell is one-phase. Use Li's phase labeling method to see if it's liquid or vapor
-                L_scalar = li_single_phase_label_(fluid_state, z_scalar, eosRegionIdx, verbosity);
+                // Cell is one-phase: the label of its stable cubic root where
+                // the cubic has a liquid and a vapour root, else Li's label.
+                L_scalar = single_phase_label_(fluid_state, z_scalar, eosRegionIdx, stage_cache,
+                                               verbosity);
             }
         } else {
             // The converged ratios seed the next warm start. A single-phase
@@ -752,6 +754,55 @@ protected:
                             "phase as oil when solved again at the phase pressures");
         }
     }
+
+    /*!
+     * \brief The label of a single phase: L = 1 (liquid) or L = 0 (vapour).
+     *
+     * The label chooses the cubic root of the phase wherever the cubic has
+     * three (CubicEOS: the smallest for a liquid, the largest for a vapour), so
+     * it decides the density, the viscosity and the enthalpy of the cell.
+     * Li's pseudo-critical temperature alone does not look at the pressure:
+     * it calls every near-pure CO2 below about 30 C liquid, also a vapour at
+     * 35 bar and 5 C, whose liquid root is then 9 times too dense. Where the
+     * feed has two distinct roots, the label is that of the root with the
+     * lower Gibbs energy, the root the stability test measured the feed on
+     * (feedTangentPlane_()). Where it has one, both labels give the same root
+     * and Li's label decides as before.
+     */
+    template <class Vector, class FlashFluidState, class ParamCache>
+    static typename Vector::field_type single_phase_label_(const FlashFluidState& fluid_state,
+                                                           const Vector& z,
+                                                           const unsigned eosRegionIdx,
+                                                           ParamCache& param_cache,
+                                                           int verbosity)
+    {
+        int stable_phase_idx = static_cast<int>(oilPhaseIdx);
+        RootCoefficients coefficients;
+        const auto plane = feedTangentPlane_(fluid_state, z, param_cache, &stable_phase_idx,
+                                             &coefficients);
+        bool distinct_roots = false;
+        if (plane) {
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Scalar liquid = coefficients[oilPhaseIdx][compIdx];
+                const Scalar vapour = coefficients[gasPhaseIdx][compIdx];
+                distinct_roots = distinct_roots
+                    || std::abs(std::log(liquid) - std::log(vapour)) > distinctRootTolerance;
+            }
+        }
+        if (!distinct_roots) {
+            return li_single_phase_label_(fluid_state, z, eosRegionIdx, verbosity);
+        }
+        const typename Vector::field_type L = stable_phase_idx == static_cast<int>(oilPhaseIdx) ? 1.0 : 0.0;
+        if (verbosity >= 1) {
+            OpmLog::debug(fmt::format("Cell is single-phase, {} (L = {}): the stable root of two",
+                                      L == 1.0 ? "liquid" : "vapor", L));
+        }
+        return L;
+    }
+
+    //! Above this |ln(phi_liquid) - ln(phi_vapour)| of some component the
+    //! feed's two cubic roots count as distinct.
+    static constexpr Scalar distinctRootTolerance = 1e-8;
 
     template <class Vector, class FlashFluidState>
     static typename Vector::field_type li_single_phase_label_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx, int verbosity)
