@@ -4,7 +4,11 @@
 # logarithms of the fugacity coefficients of the two-parameter cubic equation
 # of state of CubicEOS, and their derivatives in the mole fractions of the
 # phase and in its pressure, as straight-line code on plain numbers for each
-# number of components.
+# number of components. It also generates
+# opm/material/fluidsystems/PhasePropertyDerivatives.hpp: the properties of a
+# phase that the flash model takes after the flash (the translated molar
+# volume, the compressibility factor of the root, the density and the LBC
+# viscosity) with the same derivatives.
 #
 # The equations are written once, below (EQUATIONS), as CubicEOSParams,
 # CubicEOS and GenericOilGasWaterFluidSystem compute them. Every derivative is
@@ -18,6 +22,7 @@
 # Usage: in the opm-common top-level source directory, run
 #   ./bin/genCubicEOSDerivatives.py [--components 2,3,4,5,6,7,8,9,10] [--check]
 #                                   [--output opm/material/eos/CubicEOSDerivatives.hpp]
+#                                   [--properties-output opm/material/fluidsystems/PhasePropertyDerivatives.hpp]
 # --check compares the generated expressions with derivatives by finite
 # differences in 50-digit arithmetic (mpmath) at random states first, for up
 # to six components.
@@ -95,6 +100,52 @@ def fugacity_terms(i, S_i, b_i, A, B, Z, m1, m2):
 def translation(b_i, s_i):
     # ln of exp(-s_i B_i), which multiplies the coefficient of CubicEOS
     return -s_i * b_i
+
+
+# 5. The properties of a phase after the flash, as the flash model takes them:
+#    the molar volume of the root V = Z R T / p and the translation
+#    sum_c x_c s_c b_c with b_c = B_c R T / p (PTFlashParameterCache), the
+#    translated volume, the average molar mass (the fluid state), the density
+#    M / V_c (GenericOilGasWaterFluidSystem::density()) and the LBC viscosity
+#    (ViscosityModels::LBCWithMolarDensity()) at the molar density rho / M
+#    (GenericOilGasWaterFluidSystem::viscosity()). Per component: the molar
+#    mass M_c [kg/mol], the critical volume vc_c [m3/mol], temperature Tc_c,
+#    molar mass Mm_c [kg/kmol] and its square root, pressure pca_c [atm], and
+#    the low-pressure viscosity mys_c, which depends on T only; lbc are the LBC
+#    coefficients. The assignments are evaluated in this order.
+def phase_properties(x, b, s, M, vc, Tc, Mm, sqrtMm, pca, mys, lbc, Z, R, T, p):
+    n = len(x)
+    def total(terms):
+        return sp.Add(*terms)
+    def node(name):
+        return sp.Symbol(name)
+    lbc_polynomial = lbc[4]
+    for coefficient in reversed(lbc[:4]):
+        lbc_polynomial = lbc_polynomial * node("rhoR") + coefficient
+    return [
+        ("Vm", Z * R * T / p),
+        ("shift", total([x[c] * s[c] * (b[c] * (R * T / p)) for c in range(n)])),
+        ("Vc", node("Vm") - node("shift")),
+        ("Mavg", total([x[c] * M[c] for c in range(n)])),
+        ("rho", node("Mavg") / node("Vc")),
+        ("molarDensity", node("rho") / node("Mavg")),
+        ("sumVolume", total([x[c] * vc[c] for c in range(n)])),
+        ("xTc", total([x[c] * Tc[c] for c in range(n)])),
+        ("xMm", total([x[c] * Mm[c] for c in range(n)])),
+        ("xpca", total([x[c] * pca[c] for c in range(n)])),
+        ("sumxrM", total([x[c] * sqrtMm[c] for c in range(n)])),
+        ("my0", total([x[c] * sqrtMm[c] * mys[c] for c in range(n)]) / node("sumxrM")),
+        ("rhoPc", 1 / node("sumVolume")),
+        ("rhoR", node("molarDensity") / node("rhoPc")),
+        ("zeta", (node("xTc") / (node("xMm")**3 * node("xpca")**4))**sp.Rational(1, 6)),
+        ("sumLBC", lbc_polynomial),
+        ("mu", (node("my0") + (node("sumLBC")**4 - sp.Rational(1, 10000)) / node("zeta"))
+               * sp.Rational(1, 1000)),
+    ]
+
+
+# The properties the generated code returns, in this order.
+PHASE_PROPERTIES = ["Vc", "Z", "rho", "mu"]
 # ---------------------------------------------------------------------------
 
 
@@ -112,10 +163,14 @@ def pressure_rates():
     return p, T, rates[0], rates[1]
 
 
-def local_partial(expr, arg):
+def local_partial(expr, arg, sym=None):
     """The derivative of one equation in one of its arguments, simplified where it
-    is a rational function (the derivative of a logarithm, of the cubic)."""
+    is a rational function (the derivative of a logarithm, of the cubic). With
+    sym, a fractional power of the equation's own value is written with sym, so
+    that the derivative of y = u^q takes no other power than of y."""
     partial = sp.diff(expr, arg)
+    if sym is not None and isinstance(expr, sp.Pow) and not expr.exp.is_Integer:
+        partial = partial.subs(expr, sym)
     if partial.has(sp.log):
         return partial
     return sp.factor(sp.cancel(partial))
@@ -184,6 +239,15 @@ class Model:
         return self.memo[variable]
 
     def derivatives_(self, variable):
+        d = self.node_derivatives(variable)
+        for sym, eq in self.assignments:
+            d[sym] = sp.Add(*[partial * d[arg] for arg, partial in self.partials[sym].items()
+                              if d.get(arg, 0) != 0])
+        return [self.chain(self.total[i], d) for i in range(self.n)]
+
+    def node_derivatives(self, variable):
+        """The derivatives of the inputs, the sums of the mixing rule and the
+        root Z in one variable."""
         d = {xj: sp.Integer(1 if xj == variable else 0) for xj in self.x}
         if variable == self.p:
             for i in range(self.n):
@@ -196,17 +260,53 @@ class Model:
         d[self.B] = self.name(self.chain(self.B_eq, d))
         # The root of the cubic follows A and B: F_Z dZ + F_A dA + F_B dB = 0.
         d[self.Z] = -(self.F_A * d[self.A] + self.F_B * d[self.B]) / self.F_Z
-        for sym, eq in self.assignments:
-            d[sym] = sp.Add(*[partial * d[arg] for arg, partial in self.partials[sym].items()
-                              if d.get(arg, 0) != 0])
-        return [self.chain(self.total[i], d) for i in range(self.n)]
+        return d
+
+
+class PropertyModel:
+    """The phase properties of equations 5 for n components, with their
+    derivatives in the mole fractions and the pressure by the chain rule from
+    the root's (Model)."""
+
+    def __init__(self, model):
+        self.model = model
+        n = model.n
+        self.n = n
+        names = ["M", "vc", "Tc", "Mm", "sqrtMm", "pca", "mys"]
+        self.constants = {name: sp.symbols(f"{name}0:{n}") for name in names}
+        self.lbc = sp.symbols("lbc0:5")
+        self.R, self.T = sp.Symbol("R"), model.T
+        c = self.constants
+        self.assignments = [(sp.Symbol(name), eq) for name, eq in phase_properties(
+            model.x, model.b, model.s, c["M"], c["vc"], c["Tc"], c["Mm"], c["sqrtMm"], c["pca"],
+            c["mys"], self.lbc, model.Z, self.R, self.T, model.p)]
+        self.partials = {sym: {arg: local_partial(eq, arg, sym) for arg in eq.free_symbols}
+                         for sym, eq in self.assignments}
+        self.outputs = [model.Z if name == "Z" else sp.Symbol(name) for name in PHASE_PROPERTIES]
+        self.memo = {}
+
+    def derivatives(self, variable):
+        """d property / d variable for the properties of PHASE_PROPERTIES."""
+        if variable not in self.memo:
+            d = self.model.node_derivatives(variable)
+            # the pressure also enters equations 5 by itself
+            d[self.model.p] = sp.Integer(1 if variable == self.model.p else 0)
+            for sym, eq in self.assignments:
+                d[sym] = sp.Add(*[partial * d[arg] for arg, partial in self.partials[sym].items()
+                                  if d.get(arg, 0) != 0])
+            self.memo[variable] = [d.get(out, sp.Integer(0)) for out in self.outputs]
+        return self.memo[variable]
 
 
 class Printer(CXX17CodePrinter):
     """C++ with small integer powers as products."""
 
+    def __init__(self, largest_product=4):
+        super().__init__()
+        self.largest_product = largest_product
+
     def _print_Pow(self, expr):
-        if expr.exp.is_Integer and 2 <= abs(int(expr.exp)) <= 4:
+        if expr.exp.is_Integer and 2 <= abs(int(expr.exp)) <= self.largest_product:
             base = self.parenthesize(expr.base, precedence(expr))
             product = "*".join([base] * abs(int(expr.exp)))
             # parenthesised: the product has the precedence of a product, not of a power
@@ -358,6 +458,270 @@ def generate(n, with_composition, with_pressure, model, printer):
     return lines, ops
 
 
+PROPERTY_HEADER = """// -*- mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*-
+// vi: set et ts=4 sw=4 sts=4:
+/*
+  This file is part of the Open Porous Media project (OPM).
+
+  OPM is free software: you can redistribute it and/or modify
+  it under the terms of the GNU General Public License as published by
+  the Free Software Foundation, either version 2 of the License, or
+  (at your option) any later version.
+
+  OPM is distributed in the hope that it will be useful,
+  but WITHOUT ANY WARRANTY; without even the implied warranty of
+  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+  GNU General Public License for more details.
+
+  You should have received a copy of the GNU General Public License
+  along with OPM.  If not, see <http://www.gnu.org/licenses/>.
+
+  Consult the COPYING file in the top-level source directory of this
+  module for the precise wording of the license and the list of
+  copyright holders.
+*/
+/*!
+ * \\file
+ *
+ * \\brief The properties of an oil or gas phase that the flash model takes
+ *        after the flash, on plain numbers, with their derivatives in the
+ *        mole fractions of the phase and in its pressure at a constant
+ *        temperature: the molar volume after the volume translation, the
+ *        compressibility factor of the root of the cubic, the density and the
+ *        LBC viscosity.
+ *
+ * phaseProperties<N>() takes the mole fractions x_j of a phase (in [0, 1]),
+ * the pure-component parameters A_ij (row-major, N x N) and B_i, the volume
+ * shifts s_i, the molar masses M_i [kg/mol], the critical volumes vc_i
+ * [m3/mol], temperatures Tc_i [K] and pressures pca_i [atm], the molar masses
+ * Mm_i [kg/kmol] and their square roots, the low-pressure viscosities mys_i of
+ * the LBC correlation, its five coefficients lbc, the mixture parameters A and
+ * B, the compressibility factor Z of the phase's root (above B, not at the
+ * volume floor), m1 and m2 of the equation, the pressure p, the temperature T
+ * and the gas constant R. value[q] receives property q, in the order
+ * translated molar volume, compressibility factor, density, viscosity;
+ * slope[q * (N + 1) + j] receives d property q / d x_j and
+ * slope[q * (N + 1) + N] d property q / d p. available<N> says whether N
+ * components are generated.
+ *
+ * \\attention THIS FILE GETS AUTOMATICALLY GENERATED BY THE
+ *            "genCubicEOSDerivatives.py" SCRIPT FROM THE EQUATIONS WRITTEN
+ *            THERE. DO NOT EDIT IT MANUALLY!
+ */
+#ifndef OPM_PHASE_PROPERTY_DERIVATIVES_HPP
+#define OPM_PHASE_PROPERTY_DERIVATIVES_HPP
+
+#include <cmath>
+
+namespace Opm::PhasePropertyDerivatives {
+
+//! The number of properties phaseProperties() gives.
+inline constexpr int numProperties = 4;
+
+template <int numComponents>
+inline constexpr bool available = false;
+
+template <int numComponents>
+void phaseProperties(const double* x, const double* a, const double* b, const double* s,
+                     const double* M, const double* vc, const double* Tc, const double* Mm,
+                     const double* sqrtMm, const double* pca, const double* mys, const double* lbc,
+                     double A, double B, double Z, double m1, double m2, double p, double T,
+                     double R, double* value, double* slope);
+"""
+
+PROPERTY_FOOTER = """
+} // namespace Opm::PhasePropertyDerivatives
+
+#endif
+"""
+
+
+def generate_properties(pmodel, printer):
+    """phaseProperties<n>(): the properties' values and slopes."""
+    model, n = pmodel.model, pmodel.n
+    outputs, targets = [], []
+    for q, out in enumerate(pmodel.outputs):
+        outputs.append(out)
+        targets.append(f"value[{q}]")
+    columns = [pmodel.derivatives(v) for v in list(model.x) + [model.p]]
+    for q in range(len(pmodel.outputs)):
+        for j, column in enumerate(columns):
+            outputs.append(column[q])
+            targets.append(f"slope[{q * (n + 1) + j}]")
+    replacements, reduced = sp.cse(outputs, symbols=sp.numbered_symbols("t"), order="none")
+
+    # The assignments the code reads, with what they read, in their order.
+    needed = set()
+    for expr in [e for _, e in replacements] + reduced:
+        needed |= expr.free_symbols
+    used = []
+    for sym, eq in reversed(pmodel.assignments):
+        if sym in needed:
+            used.append((sym, eq))
+            needed |= eq.free_symbols
+    used.reverse()
+    for sym, eq in zip(model.S, model.S_eq):
+        if sym in needed:
+            needed |= eq.free_symbols
+
+    lines = ["", "template <>", f"inline void phaseProperties<{n}>("]
+    lines.append("    [[maybe_unused]] const double* x, [[maybe_unused]] const double* a,")
+    lines.append("    [[maybe_unused]] const double* b, [[maybe_unused]] const double* s,")
+    lines.append("    [[maybe_unused]] const double* M, [[maybe_unused]] const double* vc,")
+    lines.append("    [[maybe_unused]] const double* Tc, [[maybe_unused]] const double* Mm,")
+    lines.append("    [[maybe_unused]] const double* sqrtMm, [[maybe_unused]] const double* pca,")
+    lines.append("    [[maybe_unused]] const double* mys, [[maybe_unused]] const double* lbc,")
+    lines.append("    [[maybe_unused]] const double A, [[maybe_unused]] const double B,")
+    lines.append("    [[maybe_unused]] const double Z, [[maybe_unused]] const double m1,")
+    lines.append("    [[maybe_unused]] const double m2, [[maybe_unused]] const double p,")
+    lines.append("    [[maybe_unused]] const double T, [[maybe_unused]] const double R,")
+    lines.append("    [[maybe_unused]] double* value, [[maybe_unused]] double* slope)")
+    lines.append("{")
+    for i in range(n):
+        if model.x[i] in needed:
+            lines.append(f"    const double x{i} = x[{i}];")
+    for i in range(n):
+        for j in range(i, n):
+            if model.a[i][j] in needed:
+                lines.append(f"    const double a{i}_{j} = a[{i * n + j}];")
+    arrays = [("b", model.b), ("s", model.s)] + list(pmodel.constants.items())
+    for name, syms in arrays:
+        for i, sym in enumerate(syms):
+            if sym in needed:
+                lines.append(f"    const double {sym} = {name}[{i}];")
+    for k, sym in enumerate(pmodel.lbc):
+        if sym in needed:
+            lines.append(f"    const double {sym} = lbc[{k}];")
+    for sym, eq in zip(model.S, model.S_eq):
+        if sym in needed:
+            lines.append(f"    const double {sym} = {printer.doprint(eq)};")
+    for sym, eq in used:
+        lines.append(f"    const double {sym} = {printer.doprint(eq)};")
+    for sym, expr in replacements:
+        lines.append(f"    const double {sym} = {printer.doprint(expr)};")
+    for target, expr in zip(targets, reduced):
+        lines.append(f"    {target} = {printer.doprint(expr)};")
+    lines.append("}")
+    ops = sum(sp.count_ops(e) for _, e in replacements) + sum(sp.count_ops(e) for e in reduced)
+    return lines, ops
+
+
+def check_properties(pmodel, states=10, seed=2):
+    """The generated property derivatives against central differences in 50 digits."""
+    import mpmath
+    mpmath.mp.dps = 50
+    rng = random.Random(seed)
+    model, n = pmodel.model, pmodel.n
+    worst = 0.0
+    variables = list(model.x) + [model.p]
+    columns = [pmodel.derivatives(v) for v in variables]
+    unique_a = [model.a[i][j] for i in range(n) for j in range(i, n)]
+    names = list(pmodel.constants)
+    inputs = (list(model.x) + unique_a + list(model.b) + list(model.s)
+              + [sym for name in names for sym in pmodel.constants[name]] + list(pmodel.lbc)
+              + [model.A, model.B, model.Z, model.m1, model.m2, model.p, pmodel.R, pmodel.T]
+              + list(model.S) + [sym for sym, _ in pmodel.assignments])
+    functions = [sp.lambdify(inputs, column, modules="mpmath") for column in columns]
+    for _ in range(states):
+        x = [mpmath.mpf(rng.uniform(0.05, 1.0)) for _ in range(n)]
+        total = sum(x)
+        x = [xi / total for xi in x]
+        Ai = [mpmath.mpf(rng.uniform(0.05, 3.0)) for _ in range(n)]
+        a = [[mpmath.sqrt(Ai[i] * Ai[j]) * (1 - (0 if i == j else rng.uniform(0, 0.15)))
+              for j in range(n)] for i in range(n)]
+        for i in range(n):
+            for j in range(i):
+                a[i][j] = a[j][i]
+        b = [mpmath.mpf(rng.uniform(0.01, 0.3)) for _ in range(n)]
+        s = [mpmath.mpf(rng.uniform(-0.2, 0.2)) for _ in range(n)]
+        const = {"M": [mpmath.mpf(rng.uniform(0.016, 0.3)) for _ in range(n)],
+                 "vc": [mpmath.mpf(rng.uniform(1e-4, 8e-4)) for _ in range(n)],
+                 "Tc": [mpmath.mpf(rng.uniform(150, 700)) for _ in range(n)],
+                 "pca": [mpmath.mpf(rng.uniform(15, 75)) for _ in range(n)],
+                 "mys": [mpmath.mpf(rng.uniform(5e-3, 2e-2)) for _ in range(n)]}
+        const["Mm"] = [m * 1000 for m in const["M"]]
+        const["sqrtMm"] = [mpmath.sqrt(m) for m in const["Mm"]]
+        lbc = [mpmath.mpf(v) for v in ("0.10230", "0.023364", "0.058533", "-0.040758", "0.0093324")]
+        m1, m2 = 1 + mpmath.sqrt(2), 1 - mpmath.sqrt(2)
+        if rng.random() < 0.5:
+            m1, m2 = mpmath.mpf(1), mpmath.mpf(0)
+        R, T = mpmath.mpf("8.314472"), mpmath.mpf(rng.uniform(280, 450))
+        p = mpmath.mpf(rng.uniform(1e5, 3e7))
+        vapour = rng.random() < 0.5
+
+        def properties(xs, pressure):
+            scale = pressure / p
+            aa = [[a[i][j] * scale for j in range(n)] for i in range(n)]
+            bb = [b[i] * scale for i in range(n)]
+            A = sum(xs[i] * xs[j] * aa[i][j] for i in range(n) for j in range(n))
+            B = sum(xs[i] * bb[i] for i in range(n))
+            c = [1, (m1 + m2 - 1) * B - 1, A + m1 * m2 * B**2 - (m1 + m2) * B * (B + 1),
+                 -(A * B + m1 * m2 * B**2 * (B + 1))]
+            roots = [r.real for r in mpmath.polyroots(c, maxsteps=200, extraprec=200)
+                     if abs(r.imag) < mpmath.mpf(10)**-30 and r.real > B]
+            if not roots:
+                return None
+            Z = max(roots) if vapour else min(roots)
+            Vm = Z * R * T / pressure
+            shift = sum(xs[i] * s[i] * bb[i] * R * T / pressure for i in range(n))
+            Vc = Vm - shift
+            Mavg = sum(xs[i] * const["M"][i] for i in range(n))
+            rho = Mavg / Vc
+            rhoR = rho / Mavg * sum(xs[i] * const["vc"][i] for i in range(n))
+            my0 = (sum(xs[i] * const["sqrtMm"][i] * const["mys"][i] for i in range(n))
+                   / sum(xs[i] * const["sqrtMm"][i] for i in range(n)))
+            zeta = (sum(xs[i] * const["Tc"][i] for i in range(n))
+                    / (sum(xs[i] * const["Mm"][i] for i in range(n))**3
+                       * sum(xs[i] * const["pca"][i] for i in range(n))**4))**(mpmath.mpf(1) / 6)
+            poly = lbc[4]
+            for k in (3, 2, 1, 0):
+                poly = poly * rhoR + lbc[k]
+            mu = (my0 + (poly**4 - mpmath.mpf("1e-4")) / zeta) / 1000
+            return [Vc, Z, rho, mu], (A, B, Z)
+
+        base = properties(x, p)
+        if base is None:
+            continue
+        A, B, Z = base[1]
+        values = {model.A: A, model.B: B, model.Z: Z, model.m1: m1, model.m2: m2, model.p: p,
+                  pmodel.R: R, pmodel.T: T}
+        for i in range(n):
+            values[model.x[i]] = x[i]
+            values[model.b[i]] = b[i]
+            values[model.s[i]] = s[i]
+            values[model.S[i]] = sum(a[i][j] * x[j] for j in range(n))
+            for j in range(i, n):
+                values[model.a[i][j]] = a[i][j]
+        for name in names:
+            for i, sym in enumerate(pmodel.constants[name]):
+                values[sym] = const[name][i]
+        for k, sym in enumerate(pmodel.lbc):
+            values[sym] = lbc[k]
+        for sym, eq in pmodel.assignments:
+            value = eq.subs({k: v for k, v in values.items() if k in eq.free_symbols}).evalf(50)
+            values[sym] = mpmath.mpf(str(value))
+        arguments = [values[sym] for sym in inputs]
+        h = mpmath.mpf(10)**-20
+        for v, function in enumerate(functions):
+            column = function(*arguments)
+            if v < n:
+                xp = list(x); xm = list(x)
+                xp[v] += h; xm[v] -= h
+                up, down = properties(xp, p), properties(xm, p)
+                step = h
+            else:
+                up, down = properties(x, p + p * h), properties(x, p - p * h)
+                step = p * h
+            if up is None or down is None:
+                continue
+            for q in range(len(PHASE_PROPERTIES)):
+                numeric = (up[0][q] - down[0][q]) / (2 * step)
+                generated = mpmath.mpf(column[q])
+                scale = max(abs(numeric), abs(base[0][q]) / (p if v == n else 1))
+                worst = max(worst, float(abs(generated - numeric) / scale))
+    return worst
+
+
 def check(model, states=10, seed=1):
     """The generated derivatives against central differences in 50 digits."""
     import mpmath
@@ -461,21 +825,33 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--components", default=",".join(map(str, DEFAULT_COMPONENTS)))
     parser.add_argument("--output", default="opm/material/eos/CubicEOSDerivatives.hpp")
+    parser.add_argument("--properties-output",
+                        default="opm/material/fluidsystems/PhasePropertyDerivatives.hpp")
     parser.add_argument("--check", action="store_true")
     args = parser.parse_args()
     components = [int(c) for c in args.components.split(",")]
 
     printer = Printer()
+    property_printer = Printer(largest_product=8)
     body = [HEADER]
+    property_body = [PROPERTY_HEADER]
     report = []
     for n in components:
         model = Model(n)
+        pmodel = PropertyModel(model)
         if args.check and n <= 6:
             worst = check(model)
             report.append(f"N = {n}: largest relative difference to 50-digit finite differences "
                           f"{worst:.2e}")
-            if not worst < 1e-12:
+            worst_properties = check_properties(pmodel)
+            report.append(f"N = {n}: phase properties, largest relative difference to 50-digit "
+                          f"finite differences {worst_properties:.2e}")
+            if not (worst < 1e-12 and worst_properties < 1e-12):
                 sys.exit("\n".join(report) + "\nCHECK FAILED")
+        property_body.append(f"\ntemplate <>\ninline constexpr bool available<{n}> = true;")
+        lines, ops = generate_properties(pmodel, property_printer)
+        property_body.extend(lines)
+        report.append(f"N = {n}, phase properties: {ops} operations")
         body.append(f"\ntemplate <>\ninline constexpr bool available<{n}> = true;")
         for with_composition, with_pressure in ((False, False), (True, False),
                                                 (False, True), (True, True)):
@@ -486,8 +862,11 @@ def main():
     body.append(FOOTER)
     with open(args.output, "w") as out:
         out.write("\n".join(body))
+    property_body.append(PROPERTY_FOOTER)
+    with open(args.properties_output, "w") as out:
+        out.write("\n".join(property_body))
     print("\n".join(report))
-    print(f"wrote {args.output}")
+    print(f"wrote {args.output} and {args.properties_output}")
 
 
 if __name__ == "__main__":
