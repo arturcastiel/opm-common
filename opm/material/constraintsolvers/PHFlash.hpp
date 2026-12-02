@@ -47,7 +47,8 @@
  *
  * A feed of one component in its two-phase region is answered at its
  * saturation temperature, and a nearly pure feed there is started from that
- * saturation state (see PHFlash::solve()).
+ * saturation state (see PHFlash::solve()). sensitivities() gives dT and dL
+ * with respect to (h, p, z) of an answer.
  *
  * See PHFlash::solve() for the stages and their derivatives.
  *
@@ -63,7 +64,7 @@
  *   after solve() the derivatives of the state are those of the final
  *   isothermal flash at the solution temperature, held fixed (none for the
  *   saturation branch). The sensitivity of the solution temperature
- *   (dT/d{H,p,z}) is not propagated.
+ *   (dT/d{H,p,z}) is not propagated; PHFlash::sensitivities() computes it.
  * - With the caloric model the mixture enthalpy does not depend on the phase
  *   split (H = sum_i z_i h_i(T)) and increases strictly with T, so the root
  *   is unique. With the built-in provider this H is evaluated without a flash
@@ -579,6 +580,77 @@ struct PHFlash {
             return false;
         }
         return acceptAt(*temperature);
+    }
+
+    /*!
+     * \brief Sensitivities of a P-H answer to its specification: the
+     *        derivatives of the temperature T and the liquid fraction L with
+     *        respect to the molar enthalpy h, the pressure p and the overall
+     *        mole fractions z, at fixed values of the others.
+     *
+     * The composition derivatives are taken along e_i - e_{n-1}: z_i grows
+     * and the last mole fraction gives way, as in a simulator whose last
+     * mole fraction is one minus the others (index n-1 holds 0).
+     */
+    struct Sensitivities
+    {
+        Scalar dTdh = 0.0; //!< [K mol/J]
+        Scalar dTdp = 0.0; //!< [K/Pa]
+        std::array<Scalar, numComponents> dTdz{};
+        Scalar dLdh = 0.0; //!< [mol/J]
+        Scalar dLdp = 0.0; //!< [1/Pa]
+        std::array<Scalar, numComponents> dLdz{};
+    };
+
+    /*!
+     * \brief Sensitivities of the answer that solve() left in fluidState,
+     *        under the eos_departure model of the built-in provider, by the
+     *        implicit function theorem on the equations the answer solves.
+     *
+     * - Two phases: the equations of the combined Newton stage (component
+     *   balances, equal fugacities, closure, H = L h_L + (1 - L) h_V = h) in
+     *   (x, y, L, T); ds/dtheta = -J^{-1} dF/dtheta with the Jacobian J of
+     *   assembleSplit() at the answer. Its enthalpy row takes d h/d w_j as
+     *   the partial molar enthalpy, which is exact along directions that
+     *   keep the phase sums, as every direction here does.
+     * - One phase: H(T) = h of z on its stable root, so dT/dh = 1/c_p,
+     *   dT/dp = -(dH/dp)/c_p, dT/dz = -(dH/dz)/c_p; L does not move.
+     * - One component in two phases: T is the saturation temperature, which
+     *   h does not move: dT/dh = 0, dL/dh = 1/(h_L - h_V), dT/dp the
+     *   Clapeyron slope of the cubic, dL/dp from the enthalpy balance along
+     *   the saturation line. The composition derivatives are not defined
+     *   there (a trace of a second component opens a two-phase band) and are
+     *   left NaN.
+     *
+     * Both phase pressures move with p. The pressure derivatives of the
+     * enthalpies are central differences over 1e-6 p.
+     *
+     * \return nothing where the fluid system gives no analytic composition
+     *         derivatives of the fugacity coefficients, for another model, or
+     *         where an evaluation fails or J is singular
+     */
+    template <class FluidState>
+    static std::optional<Sensitivities> sensitivities(const FluidState& fluidState,
+                                                      const Config& cfg,
+                                                      const unsigned eosRegionIdx)
+    {
+        if constexpr (!analyticFugacityDerivatives) {
+            return std::nullopt;
+        }
+        else {
+            if (cfg.model != EnthalpyModel::eos_departure) {
+                return std::nullopt;
+            }
+            try {
+                return sensitivities_(fluidState, cfg, eosRegionIdx);
+            }
+            catch (const std::runtime_error&) {
+                return std::nullopt;
+            }
+            catch (const Dune::FMatrixError&) {
+                return std::nullopt;
+            }
+        }
     }
 
 private:
@@ -1808,6 +1880,231 @@ private:
         catch (const Dune::FMatrixError&) {
             return std::nullopt;
         }
+    }
+
+    //! The molar enthalpy [J/mol] of phase composition w on the cubic root
+    //! of phase rootIdx at (p, T) (both phase pressures p), as
+    //! mixtureEnthalpy() takes it.
+    static Scalar phaseEnthalpyAt(const std::array<Scalar, numComponents>& w,
+                                  const unsigned rootIdx,
+                                  const Scalar p,
+                                  const Scalar T,
+                                  const Config& cfg,
+                                  const unsigned eosRegionIdx)
+    {
+        using BuiltIn = MixtureEnthalpy<Scalar, FluidSystem>;
+        SeededState state;
+        state.setPressure(FluidSystem::oilPhaseIdx, p);
+        state.setPressure(FluidSystem::gasPhaseIdx, p);
+        state.setTemperature(SearchEval::createVariable(T, 0));
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            state.setMoleFraction(rootIdx, compIdx, w[compIdx]);
+        }
+        typename FluidSystem::template ParameterCache<SearchEval> cache(eosRegionIdx);
+        Scalar h = -Constants<Scalar>::R * T * T
+                 * BuiltIn::phaseSumLnPhi(state, cache, rootIdx).derivative(0);
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            h += w[compIdx] * cfg.cpTable[compIdx].enthalpyIntegral(T);
+        }
+        return h;
+    }
+
+    //! d ln(phi_i)/dp of phase composition w on the root of phaseIdx at (p, T).
+    static std::array<Scalar, numComponents>
+    lnPhiPressureDerivatives(const std::array<Scalar, numComponents>& w,
+                             const unsigned phaseIdx,
+                             const Scalar p,
+                             const Scalar T,
+                             const unsigned eosRegionIdx)
+    {
+        ScalarState values;
+        values.setPressure(FluidSystem::oilPhaseIdx, p);
+        values.setPressure(FluidSystem::gasPhaseIdx, p);
+        values.setTemperature(T);
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            values.setMoleFraction(phaseIdx, compIdx, w[compIdx]);
+        }
+        typename FluidSystem::template ParameterCache<Scalar> cache(eosRegionIdx);
+        cache.updatePhase(values, phaseIdx);
+        std::array<Scalar, numComponents> phi{};
+        std::array<Scalar, numComponents> dLnPhiDp{};
+        FluidSystem::fugacityCoefficientsAndDerivatives(
+            values, cache, phaseIdx, phi,
+            static_cast<std::array<std::array<Scalar, numComponents>, numComponents>*>(nullptr),
+            &dLnPhiDp);
+        return dLnPhiDp;
+    }
+
+    //! Step of the central differences in pressure, relative to p.
+    static constexpr Scalar relativePressureStep = 1e-6;
+
+    template <class FluidState>
+    static std::optional<Sensitivities> sensitivities_(const FluidState& fluidState,
+                                                       const Config& cfg,
+                                                       const unsigned eosRegionIdx)
+    {
+        constexpr int n = numComponents;
+        constexpr auto oilPhaseIdx = FluidSystem::oilPhaseIdx;
+        constexpr auto gasPhaseIdx = FluidSystem::gasPhaseIdx;
+        constexpr Scalar R = Constants<Scalar>::R;
+        const Scalar p = getValue(fluidState.pressure(oilPhaseIdx));
+        const Scalar T = getValue(fluidState.temperature(0));
+        const Scalar L = getValue(fluidState.L());
+        const Scalar dp = relativePressureStep * p;
+        std::array<Scalar, n> z{};
+        std::array<Scalar, n> x{};
+        std::array<Scalar, n> y{};
+        for (int compIdx = 0; compIdx < n; ++compIdx) {
+            z[compIdx] = getValue(fluidState.moleFraction(compIdx));
+            x[compIdx] = getValue(fluidState.moleFraction(oilPhaseIdx, compIdx));
+            y[compIdx] = getValue(fluidState.moleFraction(gasPhaseIdx, compIdx));
+        }
+        Sensitivities result;
+        const bool twoPhase = L > 0.0 && L < 1.0;
+
+        if (!twoPhase) {
+            // One phase: H(T, p, z) = h on the stable root.
+            SearchState state;
+            state.setPressure(oilPhaseIdx, p);
+            state.setPressure(gasPhaseIdx, p);
+            for (int compIdx = 0; compIdx < n; ++compIdx) {
+                state.setMoleFraction(compIdx, z[compIdx]);
+            }
+            const auto trial = onePhaseTrial(state, T, 0.0, cfg, eosRegionIdx);
+            if (!trial || !trial->slope || !(*trial->slope > 0.0)) {
+                return std::nullopt;
+            }
+            const Scalar cp = *trial->slope;
+            // The stable root at T, as onePhaseTrial() picked it.
+            const auto rootOf = [&]() {
+                SeededState s;
+                s.setPressure(oilPhaseIdx, p);
+                s.setPressure(gasPhaseIdx, p);
+                s.setTemperature(SearchEval::createVariable(T, 0));
+                for (int compIdx = 0; compIdx < n; ++compIdx) {
+                    s.setMoleFraction(oilPhaseIdx, compIdx, z[compIdx]);
+                    s.setMoleFraction(gasPhaseIdx, compIdx, z[compIdx]);
+                }
+                typename FluidSystem::template ParameterCache<SearchEval> cache(eosRegionIdx);
+                using BuiltIn = MixtureEnthalpy<Scalar, FluidSystem>;
+                const auto onLiquid = BuiltIn::phaseSumLnPhi(s, cache, oilPhaseIdx);
+                const auto onVapour = BuiltIn::phaseSumLnPhi(s, cache, gasPhaseIdx);
+                return onLiquid.value() <= onVapour.value() ? oilPhaseIdx : gasPhaseIdx;
+            };
+            const unsigned root = rootOf();
+            const Scalar dHdp = (phaseEnthalpyAt(z, root, p + dp, T, cfg, eosRegionIdx)
+                                 - phaseEnthalpyAt(z, root, p - dp, T, cfg, eosRegionIdx))
+                              / (2.0 * dp);
+            PhaseTerms terms;
+            phaseTerms(fluidState, root, z, T, cfg, eosRegionIdx, terms, true);
+            result.dTdh = 1.0 / cp;
+            result.dTdp = -dHdp / cp;
+            const auto partial = [&](const int compIdx) {
+                return cfg.cpTable[compIdx].enthalpyIntegral(T)
+                     - R * T * T * terms.dLnPhiDT[compIdx];
+            };
+            for (int compIdx = 0; compIdx + 1 < n; ++compIdx) {
+                result.dTdz[compIdx] = -(partial(compIdx) - partial(n - 1)) / cp;
+            }
+            return result;
+        }
+
+        int present = 0;
+        for (const Scalar w : z) {
+            present += w > 0.0;
+        }
+        if (present == 1) {
+            // One component at saturation.
+            const Scalar hL = phaseEnthalpyAt(x, oilPhaseIdx, p, T, cfg, eosRegionIdx);
+            const Scalar hV = phaseEnthalpyAt(y, gasPhaseIdx, p, T, cfg, eosRegionIdx);
+            PhaseTerms liquid;
+            PhaseTerms vapour;
+            phaseTerms(fluidState, oilPhaseIdx, x, T, cfg, eosRegionIdx, liquid, true);
+            phaseTerms(fluidState, gasPhaseIdx, y, T, cfg, eosRegionIdx, vapour, true);
+            const auto dLiquid = lnPhiPressureDerivatives(x, oilPhaseIdx, p, T, eosRegionIdx);
+            const auto dVapour = lnPhiPressureDerivatives(y, gasPhaseIdx, p, T, eosRegionIdx);
+            int component = 0;
+            for (int compIdx = 0; compIdx < n; ++compIdx) {
+                if (z[compIdx] > 0.0) {
+                    component = compIdx;
+                }
+            }
+            // g = ln phi_L - ln phi_V = 0 along the saturation line.
+            const Scalar gT = liquid.dLnPhiDT[component] - vapour.dLnPhiDT[component];
+            const Scalar gp = dLiquid[component] - dVapour[component];
+            const Scalar dTsat = -gp / gT;
+            const auto alongSaturation = [&](const std::array<Scalar, n>& w, const unsigned root,
+                                             const Scalar cp) {
+                const Scalar dHdp = (phaseEnthalpyAt(w, root, p + dp, T, cfg, eosRegionIdx)
+                                     - phaseEnthalpyAt(w, root, p - dp, T, cfg, eosRegionIdx))
+                                  / (2.0 * dp);
+                return dHdp + cp * dTsat;
+            };
+            const Scalar dhL = alongSaturation(x, oilPhaseIdx, liquid.heatCapacity);
+            const Scalar dhV = alongSaturation(y, gasPhaseIdx, vapour.heatCapacity);
+            result.dTdh = 0.0;
+            result.dTdp = dTsat;
+            result.dLdh = 1.0 / (hL - hV);
+            result.dLdp = -(L * dhL + (1.0 - L) * dhV) / (hL - hV);
+            result.dTdz.fill(std::numeric_limits<Scalar>::quiet_NaN());
+            result.dLdz.fill(std::numeric_limits<Scalar>::quiet_NaN());
+            return result;
+        }
+
+        // Two phases: the implicit function theorem on the combined Newton
+        // equations at the answer.
+        constexpr int liquidFractionIdx = 2 * n;
+        constexpr int temperatureIdx = 2 * n + 1;
+        Dune::FieldMatrix<Scalar, numSplitUnknowns, numSplitUnknowns> jacobian;
+        Dune::FieldVector<Scalar, numSplitUnknowns> residual;
+        assembleSplit(fluidState, z, x, y, L, T, Scalar(0.0), cfg, eosRegionIdx, jacobian,
+                      residual, /*centralHeatCapacity=*/true);
+        jacobian.invert();
+
+        // dF/dp at fixed (x, y, L, T): the fugacity rows and the enthalpy row.
+        Dune::FieldVector<Scalar, numSplitUnknowns> dFdp(0.0);
+        {
+            PhaseTerms liquid;
+            PhaseTerms vapour;
+            phaseTerms(fluidState, oilPhaseIdx, x, T, cfg, eosRegionIdx, liquid, true);
+            phaseTerms(fluidState, gasPhaseIdx, y, T, cfg, eosRegionIdx, vapour, true);
+            const auto dLiquid = lnPhiPressureDerivatives(x, oilPhaseIdx, p, T, eosRegionIdx);
+            const auto dVapour = lnPhiPressureDerivatives(y, gasPhaseIdx, p, T, eosRegionIdx);
+            for (int compIdx = 0; compIdx < n; ++compIdx) {
+                dFdp[n + compIdx] = x[compIdx] * liquid.phi[compIdx] * dLiquid[compIdx]
+                                  - y[compIdx] * vapour.phi[compIdx] * dVapour[compIdx];
+            }
+            const Scalar dhL = (phaseEnthalpyAt(x, oilPhaseIdx, p + dp, T, cfg, eosRegionIdx)
+                                - phaseEnthalpyAt(x, oilPhaseIdx, p - dp, T, cfg, eosRegionIdx))
+                             / (2.0 * dp);
+            const Scalar dhV = (phaseEnthalpyAt(y, gasPhaseIdx, p + dp, T, cfg, eosRegionIdx)
+                                - phaseEnthalpyAt(y, gasPhaseIdx, p - dp, T, cfg, eosRegionIdx))
+                             / (2.0 * dp);
+            dFdp[temperatureIdx] = L * dhL + (1.0 - L) * dhV;
+        }
+        // ds/dtheta = -J^{-1} dF/dtheta: the rows of J^{-1} for L and T.
+        const auto solved = [&](const int row, const Dune::FieldVector<Scalar, numSplitUnknowns>& rhs) {
+            Scalar v = 0.0;
+            for (int col = 0; col < numSplitUnknowns; ++col) {
+                v -= jacobian[row][col] * rhs[col];
+            }
+            return v;
+        };
+        Dune::FieldVector<Scalar, numSplitUnknowns> dFdh(0.0);
+        dFdh[temperatureIdx] = -1.0;
+        result.dTdh = solved(temperatureIdx, dFdh);
+        result.dLdh = solved(liquidFractionIdx, dFdh);
+        result.dTdp = solved(temperatureIdx, dFdp);
+        result.dLdp = solved(liquidFractionIdx, dFdp);
+        for (int compIdx = 0; compIdx + 1 < n; ++compIdx) {
+            // The balance rows L x + (1 - L) y - z: dF/dz along e_i - e_{n-1}.
+            Dune::FieldVector<Scalar, numSplitUnknowns> dFdz(0.0);
+            dFdz[compIdx] = -1.0;
+            dFdz[n - 1] = 1.0;
+            result.dTdz[compIdx] = solved(temperatureIdx, dFdz);
+            result.dLdz[compIdx] = solved(liquidFractionIdx, dFdz);
+        }
+        return result;
     }
 
     /*!
