@@ -27,7 +27,7 @@
  *
  * \brief The combined (bordered) Newton stage of the P-H flash: from a cold
  *        start, with the analytic Jacobian, a feed of one component and a
- *        nearly pure one.
+ *        nearly pure one, and the sensitivities of an answer.
  *
  * Every answer is compared with the bracket search alone at a tight
  * temperature tolerance (1e-9 K) and a tight isothermal flash (1e-11), on
@@ -367,3 +367,123 @@ BOOST_AUTO_TEST_CASE(NearlyPureCO2)
 
 BOOST_AUTO_TEST_SUITE_END()
 
+BOOST_AUTO_TEST_SUITE(Sensitivities)
+
+namespace {
+
+// The answer at (p, h, z), from the answer next to it.
+template <class F>
+typename F::State solveFrom(const typename F::State& start, const double p, const double h,
+                            const std::array<double, F::FluidSystem::numComponents>& z)
+{
+    auto fs = start;
+    fs.setPressure(F::FluidSystem::oilPhaseIdx, p);
+    fs.setPressure(F::FluidSystem::gasPhaseIdx, p);
+    for (int c = 0; c < F::FluidSystem::numComponents; ++c) {
+        fs.setMoleFraction(c, z[c]);
+    }
+    BOOST_REQUIRE(F::PhFlash::solve(fs, h, F::config(), PTFlashMethod::SsiNewton,
+                                    tightPtTolerance, region));
+    return fs;
+}
+
+// Central differences of T and L against the sensitivities at (p, h, z).
+template <class F>
+void checkAgainstDifferences(const double p, const double Tstar,
+                             const std::array<double, F::FluidSystem::numComponents>& z,
+                             const bool twoPhase)
+{
+    constexpr int n = F::FluidSystem::numComponents;
+    const auto start = F::carriedState(p, Tstar, z);
+    const double h = F::enthalpy(start);
+    const auto answer = solveFrom<F>(start, p, h, z);
+    BOOST_REQUIRE_EQUAL(F::twoPhase(answer), twoPhase);
+    const auto s = F::PhFlash::sensitivities(answer, F::config(), region);
+    BOOST_REQUIRE(s.has_value());
+
+    auto check = [](const double analytic, const double difference, const char* what) {
+        BOOST_TEST_CONTEXT(what << ": analytic " << analytic << ", difference " << difference) {
+            BOOST_CHECK_SMALL(analytic - difference,
+                              1e-4 * std::max(std::abs(difference), std::abs(analytic)) + 1e-12);
+        }
+    };
+    constexpr double dh = 0.5;
+    const auto hUp = solveFrom<F>(answer, p, h + dh, z);
+    const auto hDown = solveFrom<F>(answer, p, h - dh, z);
+    check(s->dTdh, (F::T(hUp) - F::T(hDown)) / (2 * dh), "dT/dh");
+    check(s->dLdh, (F::L(hUp) - F::L(hDown)) / (2 * dh), "dL/dh");
+
+    const double dp = 1e-4 * p;
+    const auto pUp = solveFrom<F>(answer, p + dp, h, z);
+    const auto pDown = solveFrom<F>(answer, p - dp, h, z);
+    check(s->dTdp, (F::T(pUp) - F::T(pDown)) / (2 * dp), "dT/dp");
+    check(s->dLdp, (F::L(pUp) - F::L(pDown)) / (2 * dp), "dL/dp");
+
+    if (!twoPhase) {
+        BOOST_CHECK_EQUAL(s->dLdh, 0.0);
+        BOOST_CHECK_EQUAL(s->dLdp, 0.0);
+    }
+    constexpr double dz = 1e-5;
+    for (int c = 0; c + 1 < n; ++c) {
+        if (!(z[c] > 0.0)) {
+            continue;
+        }
+        auto up = z;
+        auto down = z;
+        up[c] += dz;
+        up[n - 1] -= dz;
+        down[c] -= dz;
+        down[n - 1] += dz;
+        const auto zUp = solveFrom<F>(answer, p, h, up);
+        const auto zDown = solveFrom<F>(answer, p, h, down);
+        check(s->dTdz[c], (F::T(zUp) - F::T(zDown)) / (2 * dz), "dT/dz");
+        check(s->dLdz[c], (F::L(zUp) - F::L(zDown)) / (2 * dz), "dL/dz");
+    }
+}
+
+} // namespace
+
+BOOST_AUTO_TEST_CASE(TwoPhases)
+{
+    checkAgainstDifferences<Ternary>(80e5, 340., ternaryZ, true);
+    checkAgainstDifferences<Binary>(100e5, 350., binaryZ, true);
+}
+
+BOOST_AUTO_TEST_CASE(OnePhase)
+{
+    // a liquid and a vapour: dL = 0, dT/dh = 1/c_p
+    checkAgainstDifferences<Binary>(300e5, 300., binaryZ, false);
+    checkAgainstDifferences<Binary>(5e5, 550., binaryZ, false);
+}
+
+BOOST_AUTO_TEST_CASE(OneComponentLimit)
+{
+    // Pure CO2 at saturation: the enthalpy moves the vapour fraction, not the
+    // temperature (dT/dh = 0), and the pressure moves the temperature along
+    // the saturation line.
+    constexpr double p = 60e5;
+    constexpr std::array<double, 3> z = {1.0, 0.0, 0.0};
+    constexpr double h = -8000.;
+    auto answer = Ternary::coldState(p, 425., z);
+    BOOST_REQUIRE(Ternary::PhFlash::solve(answer, h, Ternary::config(), PTFlashMethod::SsiNewton,
+                                          ptTolerance, region));
+    BOOST_REQUIRE(Ternary::twoPhase(answer));
+    const auto s = Ternary::PhFlash::sensitivities(answer, Ternary::config(), region);
+    BOOST_REQUIRE(s.has_value());
+    BOOST_CHECK_EQUAL(s->dTdh, 0.0);
+    constexpr double dh = 10.;
+    const auto hUp = solveFrom<Ternary>(answer, p, h + dh, z);
+    const auto hDown = solveFrom<Ternary>(answer, p, h - dh, z);
+    BOOST_CHECK_SMALL(Ternary::T(hUp) - Ternary::T(hDown), 1e-9);
+    BOOST_CHECK_SMALL(s->dLdh - (Ternary::L(hUp) - Ternary::L(hDown)) / (2 * dh),
+                      1e-6 * std::abs(s->dLdh));
+    const double dp = 1e-4 * p;
+    const auto pUp = solveFrom<Ternary>(answer, p + dp, h, z);
+    const auto pDown = solveFrom<Ternary>(answer, p - dp, h, z);
+    const double dTdp = (Ternary::T(pUp) - Ternary::T(pDown)) / (2 * dp);
+    const double dLdp = (Ternary::L(pUp) - Ternary::L(pDown)) / (2 * dp);
+    BOOST_CHECK_SMALL(s->dTdp - dTdp, 1e-4 * std::abs(dTdp));
+    BOOST_CHECK_SMALL(s->dLdp - dLdp, 1e-4 * std::abs(dLdp));
+}
+
+BOOST_AUTO_TEST_SUITE_END()
