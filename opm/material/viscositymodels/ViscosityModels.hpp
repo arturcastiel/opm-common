@@ -32,6 +32,7 @@
 
 #include <opm/common/Exceptions.hpp>
 #include <opm/input/eclipse/Units/Units.hpp>
+#include <opm/material/common/MathToolbox.hpp>
 
 #include <array>
 #include <type_traits>
@@ -110,7 +111,7 @@ public:
             xsum_Mm += x * Mm;
             xsum_p_ca += x * p_ca;
 
-            const LhsEval xrM = x * std::sqrt(Mm);
+            const LhsEval xrM = x * Opm::sqrt(Mm);
             const LhsEval mys = componentLowPressureViscosity_(T, compIdx, T_c, Mm, p_ca);
             my0 += xrM * mys;
             sumxrM += xrM;
@@ -171,7 +172,7 @@ public:
             sumMm += x * Mm;
             sumVolume += x * v_c;
 
-            const LhsEval xrM = x * std::sqrt(Mm);
+            const LhsEval xrM = x * Opm::sqrt(Mm);
             const LhsEval mys = componentLowPressureViscosity_(T, compIdx, T_c, Mm, p_ca);
             my0 += xrM * mys;
             sumxrM += xrM;
