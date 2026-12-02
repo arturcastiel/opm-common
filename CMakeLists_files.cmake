@@ -1536,6 +1536,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/fluidsystems/H2ON2LiquidPhaseFluidSystem.hpp
   opm/material/fluidsystems/LiquidPhase.hpp
   opm/material/fluidsystems/NullParameterCache.hpp
+  opm/material/fluidsystems/PhasePropertyDerivatives.hpp
   opm/material/fluidsystems/PTFlashParameterCache.hpp
   opm/material/fluidsystems/ParameterCacheBase.hpp
   opm/material/fluidsystems/PhaseUsageInfo.hpp
