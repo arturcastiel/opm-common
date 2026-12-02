@@ -34,6 +34,7 @@ struct FlashStatistics
     long stabilityTests = 0;      //!< calls of the two-trial stability test
     long stabilityIterations = 0; //!< substitution steps of the stability trials
     long stabilityEarlyExits = 0; //!< trials stopped at a point that proves instability
+    long stabilityOneSidedTests = 0; //!< tests that grew one trial only (single_sided)
     long ssiIterations = 0;       //!< substitution steps of the two-phase split
     long newtonIterations = 0;    //!< Newton steps of the two-phase split
     long rachfordRiceSolves = 0;  //!< Rachford-Rice solves

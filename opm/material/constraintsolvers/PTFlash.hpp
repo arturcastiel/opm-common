@@ -216,6 +216,10 @@ public:
         //! the stationary point the trial reached in the cell's last test,
         //! where it reached one away from the feed.
         bool warm_trials = false;
+        //! APPROXIMATE, with warm_trials: of a cell whose last test had one
+        //! trial at a stationary point and the other collapsed, only the
+        //! first is grown, see phaseStabilityTest_().
+        bool single_sided = false;
     };
 
     /*!
@@ -652,6 +656,7 @@ protected:
                                 verbosity, &stage_cache,
                                 feed_on_roots, memory_trials,
                                 next_memory != nullptr ? &tested_trials : nullptr,
+                                memory_trials != nullptr && memory_options->single_sided,
                                 &test_stopped_early);
             // A cell that turns unstable is tested again from the incoming
             // ratios, as without the memory: the split then starts from the
@@ -661,7 +666,7 @@ protected:
                 phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                     verbosity, &stage_cache, feed_on_roots, nullptr,
                                     next_memory != nullptr ? &tested_trials : nullptr,
-                                    &test_stopped_early);
+                                    false, &test_stopped_early);
             }
             stable_by_test = is_single_phase;
         }
@@ -1602,6 +1607,13 @@ protected:
      *        second-order steps from its first evaluation; where it collapses
      *        onto the feed, it is grown again from \p K.
      * \param[out] ended If given, how the trials ended.
+     * \param single_sided APPROXIMATE, with \p warm: of a cell whose last
+     *        test had one trial at a stationary point away from the feed and
+     *        the other collapsed, only the first trial is grown, from that
+     *        point (the shadow region of Rasmussen, Krejbjerg, Michelsen and
+     *        Bjurstrom, SPE Reservoir Evaluation & Engineering 9 (2006)
+     *        32-38). Where it ends at a stationary point again, the other
+     *        trial is taken to collapse again; a rule, not a proof.
      * \param[out] stopped_early If given, a trial may stop at a point that
      *        proves the instability (see checkStability_()), and this tells
      *        whether one did.
@@ -1612,6 +1624,7 @@ protected:
                                     const RootCoefficients* feed_coefficients = nullptr,
                                     const StabilityTrials* warm = nullptr,
                                     StabilityTrials* ended = nullptr,
+                                    const bool single_sided = false,
                                     bool* stopped_early = nullptr)
     {
         // The trial composition is evaluated on its candidate phase root. The
@@ -1623,11 +1636,6 @@ protected:
             return feed_coefficients != nullptr ? &(*feed_coefficients)[phaseIdx] : nullptr;
         };
         OPM_FLASH_COUNT(stabilityTests);
-        bool liquid_trial_is_trivial, vapour_trial_is_trivial;
-        ComponentVector liquid_trial_composition, vapour_trial_composition;
-        typename FlashFluidState::ValueType liquid_trial_sum, vapour_trial_sum;
-        ComponentVector vapour_trial_k = K;
-        ComponentVector liquid_trial_k = K;
         const auto warm_start = [warm](const int trial, ComponentVector& trial_k) {
             if (warm == nullptr || !warm->stationary[trial]) {
                 return stabilityNewtonStart;
@@ -1637,80 +1645,79 @@ protected:
             }
             return warmStabilityNewtonStart;
         };
-        const int vapour_newton_start = warm_start(0, vapour_trial_k);
-        const int liquid_newton_start = warm_start(1, liquid_trial_k);
         // Both trials evaluate the feed; with one real root they share it.
         FeedEvaluation<typename FlashFluidState::ValueType> feed;
-        // A trial point below the tangent plane of the feed decides the test.
-        bool vapour_trial_proves_instability = false;
-        bool liquid_trial_proves_instability = false;
-
-        // Grow a vapour-like trial from a liquid reference state.
-        if (verbosity == 3 || verbosity == 4) {
-            OpmLog::debug("Stability test for vapor phase:");
+        // Per trial, the vapour-like one first: how it ended (a trial not
+        // grown counts as one that collapsed onto the feed), and whether a
+        // point below the tangent plane of the feed decided the test.
+        std::array<bool, 2> trial_is_trivial{true, true};
+        std::array<ComponentVector, 2> trial_compositions{z, z};
+        std::array<typename FlashFluidState::ValueType, 2> trial_sum{1.0, 1.0};
+        std::array<ComponentVector, 2> trial_k{K, K};
+        std::array<bool, 2> trial_proves_instability{false, false};
+        const auto grow = [&](const int trial) {
+            const bool is_vapour_trial = trial == 0;
+            // The vapour-like trial grows from a liquid reference state, the
+            // liquid-like one from a vapour reference state.
+            const int reference_phase_idx
+                = is_vapour_trial ? static_cast<int>(oilPhaseIdx) : static_cast<int>(gasPhaseIdx);
+            if (verbosity == 3 || verbosity == 4) {
+                OpmLog::debug(is_vapour_trial ? "Stability test for vapor phase:"
+                                              : "Stability test for liquid phase:");
+            }
+            const int newton_start = warm_start(trial, trial_k[trial]);
+            checkStability_(fluid_state, trial_is_trivial[trial], trial_k[trial],
+                            trial_compositions[trial], trial_sum[trial], z, is_vapour_trial,
+                            reference_phase_idx, eosRegionIdx, verbosity,
+                            feed_on_root(reference_phase_idx), stage_cache, &feed, newton_start,
+                            stopped_early != nullptr ? &trial_proves_instability[trial] : nullptr);
+            // A trial started at its stationary point of the cell's last test
+            // that collapses onto the feed has lost that point; grown again
+            // from the incoming ratios, as without the memory, it decides.
+            if (trial_is_trivial[trial] && newton_start == warmStabilityNewtonStart) {
+                trial_k[trial] = K;
+                checkStability_(fluid_state, trial_is_trivial[trial], trial_k[trial],
+                                trial_compositions[trial], trial_sum[trial], z, is_vapour_trial,
+                                reference_phase_idx, eosRegionIdx, verbosity,
+                                feed_on_root(reference_phase_idx), stage_cache, &feed,
+                                stabilityNewtonStart,
+                                stopped_early != nullptr ? &trial_proves_instability[trial] : nullptr);
+            }
+        };
+        const auto finds_no_instability = [&](const int trial) {
+            return !trial_proves_instability[trial]
+                && (trial_sum[trial] < 1.0 + stabilityTolerance || trial_is_trivial[trial]);
+        };
+        // single_sided (APPROXIMATE): of a cell whose last test had one trial
+        // at a stationary point above the tangent plane and the other
+        // collapsed onto the feed, only the first is grown, from that point.
+        const bool one_sided = single_sided && warm != nullptr
+            && warm->stationary[0] != warm->stationary[1];
+        const int first = one_sided && warm->stationary[1] ? 1 : 0;
+        grow(first);
+        // One-sided, a first trial that ended at a stationary point again
+        // stands for both: above the plane, the other is taken to collapse
+        // again; below it, the cell is tested again from the incoming ratios
+        // (see flashScalar_()). Otherwise the other trial is grown: it gives
+        // the split its other phase.
+        if (one_sided && !trial_is_trivial[first]) {
+            OPM_FLASH_COUNT(stabilityOneSidedTests);
         }
-        checkStability_(fluid_state,
-                        vapour_trial_is_trivial,
-                        vapour_trial_k,
-                        vapour_trial_composition,
-                        vapour_trial_sum,
-                        z,
-                        /*is_vapour_trial=*/true,
-                        static_cast<int>(oilPhaseIdx),
-                        eosRegionIdx,
-                        verbosity,
-                        feed_on_root(oilPhaseIdx),
-                        stage_cache,
-                        &feed,
-                        vapour_newton_start,
-                        stopped_early != nullptr ? &vapour_trial_proves_instability : nullptr);
-        // A trial started at its stationary point of the cell's last test that
-        // collapses onto the feed has lost that point; grown again from the
-        // incoming ratios, as without the memory, it decides.
-        if (vapour_trial_is_trivial && vapour_newton_start == warmStabilityNewtonStart) {
-            vapour_trial_k = K;
-            checkStability_(fluid_state, vapour_trial_is_trivial, vapour_trial_k,
-                            vapour_trial_composition, vapour_trial_sum, z,
-                            /*is_vapour_trial=*/true, static_cast<int>(oilPhaseIdx), eosRegionIdx,
-                            verbosity, feed_on_root(oilPhaseIdx), stage_cache, &feed,
-                            stabilityNewtonStart,
-                            stopped_early != nullptr ? &vapour_trial_proves_instability : nullptr);
+        else {
+            grow(1 - first);
         }
-        const bool vapour_trial_finds_no_instability = !vapour_trial_proves_instability
-            && ((vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial);
-
-        // Grow a liquid-like trial from a vapour reference state.
-        if (verbosity == 3 || verbosity == 4) {
-            OpmLog::debug("Stability test for liquid phase:");
-        }
-        checkStability_(fluid_state,
-                        liquid_trial_is_trivial,
-                        liquid_trial_k,
-                        liquid_trial_composition,
-                        liquid_trial_sum,
-                        z,
-                        /*is_vapour_trial=*/false,
-                        static_cast<int>(gasPhaseIdx),
-                        eosRegionIdx,
-                        verbosity,
-                        feed_on_root(gasPhaseIdx),
-                        stage_cache,
-                        &feed,
-                        liquid_newton_start,
-                        stopped_early != nullptr ? &liquid_trial_proves_instability : nullptr);
-        if (liquid_trial_is_trivial && liquid_newton_start == warmStabilityNewtonStart) {
-            liquid_trial_k = K;
-            checkStability_(fluid_state, liquid_trial_is_trivial, liquid_trial_k,
-                            liquid_trial_composition, liquid_trial_sum, z,
-                            /*is_vapour_trial=*/false, static_cast<int>(gasPhaseIdx), eosRegionIdx,
-                            verbosity, feed_on_root(gasPhaseIdx), stage_cache, &feed,
-                            stabilityNewtonStart,
-                            stopped_early != nullptr ? &liquid_trial_proves_instability : nullptr);
-        }
-        const bool liquid_trial_finds_no_instability = !liquid_trial_proves_instability
-            && ((liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial);
+        const bool vapour_trial_is_trivial = trial_is_trivial[0];
+        const bool liquid_trial_is_trivial = trial_is_trivial[1];
+        const ComponentVector& vapour_trial_composition = trial_compositions[0];
+        const ComponentVector& liquid_trial_composition = trial_compositions[1];
+        const auto& vapour_trial_sum = trial_sum[0];
+        const auto& liquid_trial_sum = trial_sum[1];
+        const ComponentVector& vapour_trial_k = trial_k[0];
+        const ComponentVector& liquid_trial_k = trial_k[1];
+        const bool vapour_trial_finds_no_instability = finds_no_instability(0);
+        const bool liquid_trial_finds_no_instability = finds_no_instability(1);
         if (stopped_early != nullptr) {
-            *stopped_early = vapour_trial_proves_instability || liquid_trial_proves_instability;
+            *stopped_early = trial_proves_instability[0] || trial_proves_instability[1];
         }
         if (ended != nullptr) {
             ended->stationary = {!vapour_trial_is_trivial, !liquid_trial_is_trivial};
