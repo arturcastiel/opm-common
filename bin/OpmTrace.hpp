@@ -318,7 +318,16 @@ public:
     }
 
 private:
-    using Combination = std::map<int, Sym>; // node read more than once (or seeded) -> its coefficient
+    // A coefficient is kept as a list of scaled terms and summed only where it is used (finalize_()), so that the
+    // terms of a sum stay apart and like terms are collected: a coefficient whose terms are those of a sum the values
+    // already hold, each read twice (the mixing rule's sum_j A_kj x_j), becomes that node times 2.
+    struct Term
+    {
+        double scale;
+        Sym node; // a constant node 1 for a constant term
+    };
+    using Terms = std::vector<Term>;
+    using Combination = std::map<int, Terms>;
 
     Graph& g_;
     int n_;
@@ -359,20 +368,101 @@ private:
     // The derivative of an argument as a combination: itself if it has slots, its combination if it is read once.
     Combination argument_(int id) const
     {
-        if (slots_.count(id)) return Combination{{id, Sym(1.0)}};
+        if (slots_.count(id)) return Combination{{id, Terms{{1.0, Sym(1.0)}}}};
         const auto it = combination_.find(id);
         return it == combination_.end() ? Combination{} : it->second;
+    }
+
+    static bool constantOnly_(const Terms& terms, double& total)
+    {
+        total = 0.0;
+        for (const Term& t : terms) {
+            if (!t.node.isConstant()) return false;
+            total += t.scale * t.node.constant();
+        }
+        return true;
+    }
+
+    //! The sum of scaled terms in a canonical order: like terms collected; a scale common to all of them that is a
+    //! power of two is taken out of the sum (exact); the others in the order of their nodes.
+    static Sym finalize_(const Terms& terms)
+    {
+        double constant = 0.0;
+        std::map<int, std::pair<Sym, double>> like;
+        for (const Term& t : terms) {
+            if (t.node.isConstant()) {
+                constant += t.scale * t.node.constant();
+            }
+            else {
+                auto [it, inserted] = like.try_emplace(t.node.id, t.node, 0.0);
+                it->second.second += t.scale;
+            }
+        }
+        Sym sum = Sym(0.0);
+        if (!like.empty()) {
+            const double m = like.begin()->second.second;
+            int exponent = 0;
+            bool common = m != 0.0 && std::frexp(std::abs(m), &exponent) == 0.5;
+            for (const auto& [id, entry] : like) common = common && entry.second == m;
+            for (const auto& [id, entry] : like) {
+                if (entry.second == 0.0) continue;
+                sum = sum + (common || entry.second == 1.0 ? entry.first
+                                                           : entry.first * Sym(entry.second));
+            }
+            if (common) sum = sum * Sym(m);
+        }
+        return constant == 0.0 ? sum : sum + Sym(constant);
     }
 
     static void add_(Combination& into, const Combination& c, const Sym& factor)
     {
         if (factor.isZero()) return;
-        for (const auto& [node, coefficient] : c) {
-            const Sym term = coefficient * factor;
-            auto it = into.find(node);
-            if (it == into.end()) into.emplace(node, term);
-            else it->second = it->second + term;
+        for (const auto& [node, terms] : c) {
+            Terms& target = into[node];
+            if (factor.isConstant()) {
+                for (const Term& t : terms) target.push_back({t.scale * factor.constant(), t.node});
+                continue;
+            }
+            std::map<int, int> distinct;
+            for (const Term& t : terms) distinct[t.node.isConstant() ? -1 : t.node.id] = 1;
+            if (distinct.size() <= 2) {
+                // the terms stay apart (a product's partials are few)
+                for (const Term& t : terms) {
+                    target.push_back({t.scale, t.node.isConstant() ? factor * t.node : t.node * factor});
+                }
+            }
+            else {
+                target.push_back({1.0, finalize_(terms) * factor});
+            }
         }
+    }
+
+    // The derivatives in every slot of a combination of nodes with slots.
+    std::vector<Sym> materialize_(const Combination& c) const
+    {
+        std::vector<Terms> perSlot(n_);
+        for (const auto& [node, terms] : c) {
+            const auto& ds = slots_.at(node);
+            double total = 0.0;
+            const bool constantCoefficient = constantOnly_(terms, total);
+            const Sym coefficient = constantCoefficient ? Sym(total) : finalize_(terms);
+            for (int k = 0; k < n_; ++k) {
+                const Sym& v = ds[k];
+                if (v.isZero()) continue;
+                if (v.isConstant()) {
+                    for (const Term& t : terms) perSlot[k].push_back({t.scale * v.constant(), t.node});
+                }
+                else if (constantCoefficient) {
+                    perSlot[k].push_back({total, v});
+                }
+                else {
+                    perSlot[k].push_back({1.0, coefficient * v});
+                }
+            }
+        }
+        std::vector<Sym> d(n_);
+        for (int k = 0; k < n_; ++k) d[k] = finalize_(perSlot[k]);
+        return d;
     }
 
     void differentiate_(int id)
@@ -422,14 +512,7 @@ private:
         }
         if (uses_[id] > 1) {
             // read more than once: its derivative in every slot
-            std::vector<Sym> d(n_, Sym(0.0));
-            for (const auto& [node, coefficient] : c) {
-                const auto& ds = slots_.at(node);
-                for (int k = 0; k < n_; ++k) {
-                    d[k] = d[k] + coefficient * ds[k];
-                }
-            }
-            slots_[id] = std::move(d);
+            slots_[id] = materialize_(c);
         }
         else {
             combination_[id] = std::move(c);
@@ -441,12 +524,7 @@ private:
         const auto it = slots_.find(id);
         if (it != slots_.end()) return it->second;
         // a target read once elsewhere, or a node not live
-        std::vector<Sym> d(n_, Sym(0.0));
-        for (const auto& [node, coefficient] : argument_(id)) {
-            const auto& ds = slots_.at(node);
-            for (int k = 0; k < n_; ++k) d[k] = d[k] + coefficient * ds[k];
-        }
-        return d;
+        return materialize_(argument_(id));
     }
 };
 
