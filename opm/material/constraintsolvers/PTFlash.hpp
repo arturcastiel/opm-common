@@ -30,6 +30,7 @@
 #define OPM_PT_FLASH_HPP
 
 #include <opm/material/constraintsolvers/FlashStatistics.hpp>
+#include <opm/material/constraintsolvers/PTFlashCache.hpp>
 #include <opm/material/constraintsolvers/PTFlashMethod.hpp>
 #include <opm/material/constraintsolvers/RachfordRice.hpp>
 #include <opm/material/fluidmatrixinteractions/NullMaterial.hpp>
@@ -169,8 +170,14 @@ public:
 
         scalar_state.setTemperature(Opm::getValue(fluid_state.temperature(0)));
 
-        const auto [is_single_phase, newton_jacobian]
-            = flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
+        // A flash cache, where a simulator opened one for this cell, may start
+        // the scalar flash and give the derivatives; it never sets a value.
+        using Cache = PTFlashCache<Scalar, FluidSystem>;
+        const auto [is_single_phase, newton_jacobian] = Cache::template solveScalar<PTFlash>(
+            scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, [&]() {
+                return flashScalar_(scalar_state, twoPhaseMethod, flash_tolerance, eosRegionIdx,
+                                    verbosity);
+            });
 
         // Callers warm-start the next flash from these, see flashScalar_().
         if (!is_single_phase) {
@@ -178,11 +185,16 @@ public:
                 fluid_state.setKvalue(compIdx, scalar_state.K(compIdx));
             }
         }
+        if (Cache::template derivatives<PTFlash>(scalar_state, fluid_state, is_single_phase,
+                                                 twoPhaseMethod, flash_tolerance, eosRegionIdx)) {
+            return is_single_phase;
+        }
 
         // The derivative pass sets the phase compositions and L of the caller
         // with their values and derivatives.
         updateDerivatives_(scalar_state, fluid_state, eosRegionIdx, is_single_phase,
                            newton_jacobian);
+        Cache::record(scalar_state, fluid_state, is_single_phase, eosRegionIdx);
 
         return is_single_phase;
     } //end solve
