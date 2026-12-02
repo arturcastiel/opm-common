@@ -143,7 +143,8 @@ bool temperatureByAd(const std::array<Scalar, N>& x, const Scalar p, const Scala
 
 // The derivatives of dS/dT in x_j, p and T (slot k of temperatureByAd()) by central differences of dS/dT from
 // automatic differentiation, with steps h and 2h combined by Richardson extrapolation; false where a state of the
-// stencil cannot be evaluated or the forward and backward differences disagree (the root changes inside it).
+// stencil cannot be evaluated or the forward and backward differences over h or over 2h disagree (the root changes
+// inside the stencil).
 template <int N>
 bool secondOrderByDifferences(std::array<Scalar, N> x, Scalar p, Scalar T, const unsigned phaseIdx, const int k,
                               const Scalar h, Scalar& derivative)
@@ -164,8 +165,10 @@ bool secondOrderByDifferences(std::array<Scalar, N> x, Scalar p, Scalar T, const
     if (!dSdT(-2 * h, m2) || !dSdT(-h, m1) || !dSdT(0.0, c0) || !dSdT(h, p1) || !dSdT(2 * h, p2)) {
         return false;
     }
-    const Scalar forward = (p1 - c0) / h, backward = (c0 - m1) / h;
-    if (!(std::abs(forward - backward) <= 1e-3 * std::max(std::abs(forward), std::abs(backward)))) {
+    const auto agree = [](const Scalar forward, const Scalar backward) {
+        return std::abs(forward - backward) <= 1e-3 * std::max(std::abs(forward), std::abs(backward));
+    };
+    if (!agree((p1 - c0) / h, (c0 - m1) / h) || !agree((p2 - c0) / (2 * h), (c0 - m2) / (2 * h))) {
         return false;
     }
     derivative = (4.0 * (p1 - m1) / (2 * h) - (p2 - m2) / (4 * h)) / 3.0;
