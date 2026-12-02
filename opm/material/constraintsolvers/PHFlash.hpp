@@ -44,7 +44,11 @@
  *      split it finds starts the iteration again.
  *   2. A safeguarded Newton iteration on T from the incoming temperature.
  *   3. A bracket search, refined by false position.
- * *
+ *
+ * A feed of one component in its two-phase region is answered at its
+ * saturation temperature, and a nearly pure feed there is started from that
+ * saturation state (see PHFlash::solve()).
+ *
  * See PHFlash::solve() for the stages and their derivatives.
  *
  * Contract notes:
@@ -57,8 +61,9 @@
  * - The fluid state's value type has to be a DenseAd::Evaluation, as
  *   PTFlash::solve requires; plain-double states do not compile. Values only:
  *   after solve() the derivatives of the state are those of the final
- *   isothermal flash at the solution temperature, held fixed. The sensitivity
- *   of the solution temperature (dT/d{H,p,z}) is not propagated.
+ *   isothermal flash at the solution temperature, held fixed (none for the
+ *   saturation branch). The sensitivity of the solution temperature
+ *   (dT/d{H,p,z}) is not propagated.
  * - With the caloric model the mixture enthalpy does not depend on the phase
  *   split (H = sum_i z_i h_i(T)) and increases strictly with T, so the root
  *   is unique. With the built-in provider this H is evaluated without a flash
@@ -69,9 +74,9 @@
  *   that switching the single-phase label alone would cause. A pure fluid at
  *   saturation keeps a real jump: an enthalpy between the liquid and vapour
  *   values there has a physical two-phase solution, whose vapour fraction the
- *   enthalpy fixes. A search over temperature alone cannot represent it, so
- *   solve() reports failure there. This is a limitation of the method, not a
- *   case without a solution.
+ *   enthalpy fixes. A search over temperature alone cannot represent it;
+ *   with PHFlashConfig::pureComponent the saturation branch solves it, and
+ *   without it solve() reports failure there.
  * - Where the isothermal flash or the enthalpy cannot be evaluated (see the
  *   note on solve()), that temperature is skipped and the search goes on past
  *   it, both while it looks for a bracket and on a bracket. A root inside a
@@ -173,6 +178,12 @@ struct PHFlashConfig {
     //! evaluations (three updates of a phase instead of six); the same
     //! residual.
     bool seededOnePhase = true;
+    //! Solve a feed of one component (every other mole fraction zero) at
+    //! its saturation temperature where the specified enthalpy lies between
+    //! those of its saturated liquid and vapour: there the enthalpy fixes the
+    //! vapour fraction and not the temperature, which a search over the
+    //! temperature cannot represent.
+    bool pureComponent = true;
 };
 
 /*!
@@ -207,6 +218,13 @@ struct PHFlash {
      * state flashed there meets cfg.enthalpyTolerance. Each stage falls back
      * to the next if it does not converge or if its solution is not accepted.
      *
+     *   0. With cfg.pureComponent and the built-in eos_departure model, a
+     *      feed of one component whose enthalpy lies between those of its
+     *      saturated liquid and vapour is answered at its saturation
+     *      temperature with the lever rule (saturationStart()); a feed of at
+     *      least 1 - nearPureFeed of one component there, without a split
+     *      carried in, runs the combined Newton iteration of stage 1 from
+     *      that saturation state, verified as in stage 1.
      *   1. With cfg.newtonStart, cfg.combinedNewton and the built-in
      *      eos_departure model, Newton's method from the incoming phase split
      *      (fromIncomingSplit()): on the split and T together for two phases
@@ -386,6 +404,55 @@ struct PHFlash {
                                                    eosRegionIdx, verbosity,
                                                    SplitReuse::tested));
         };
+
+        // A feed of one component inside its two-phase region: the
+        // saturation temperature and the vapour fraction the enthalpy gives.
+        // A feed that is nearly one component, with an enthalpy inside that
+        // component's two-phase region and no split carried in: the combined
+        // Newton stage from the saturation state of that component, verified
+        // as stage 1 (a narrow-boiling feed, whose two-phase band a search
+        // over T can step over).
+        if constexpr (builtInProvider) {
+            if (cfg.pureComponent && cfg.model == EnthalpyModel::eos_departure) {
+                const auto saturated = saturationStart(fluidState, hSpec, tLo, tHi, cfg,
+                                                       eosRegionIdx);
+                if (saturated && saturated->pure
+                    && setPureSplit(fluidState, *saturated, eosRegionIdx)) {
+                    if (verbosity >= 1) {
+                        OpmLog::debug(fmt::format("PHFlash: one component at its saturation "
+                                                  "temperature {} K",
+                                                  saturated->saturation.temperature));
+                    }
+                    return true;
+                }
+                const Scalar incomingL = getValue(fluidState.L());
+                const bool carriesSplit = incomingL > 0.0 && incomingL < 1.0;
+                if (saturated && !carriesSplit && cfg.newtonStart && cfg.combinedNewton) {
+                    const auto split = splitNewton(fluidState, saturated->x, saturated->y,
+                                                   saturated->liquidFraction,
+                                                   saturated->saturation.temperature, hSpec,
+                                                   tLo, tHi, cfg, ptTolerance, eosRegionIdx);
+                    if (split && split->liquidFraction > 0.0 && split->liquidFraction < 1.0) {
+                        warmStart.storeSplit(split->ratios, split->liquidFraction,
+                                             split->temperature);
+                        using ValueType = typename FluidState::ValueType;
+                        const auto residual
+                            = flashedResidual(fluidState, ValueType(split->temperature), hSpec,
+                                              cfg, warmStart, twoPhaseMethod, ptTolerance,
+                                              eosRegionIdx, verbosity, SplitReuse::tested);
+                        const Scalar flashedL = getValue(fluidState.L());
+                        if (withinTolerance(residual) && flashedL > 0.0 && flashedL < 1.0) {
+                            if (verbosity >= 1) {
+                                OpmLog::debug(fmt::format("PHFlash: solved from the saturation "
+                                                          "state of the main component at {} K",
+                                                          split->temperature));
+                            }
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
 
         // Stage 1: a phase split carried by the incoming state is solved for
         // together with the temperature, without an isothermal flash; one
@@ -1395,6 +1462,284 @@ private:
             terms.enthalpy += w[compIdx] * cfg.cpTable[compIdx].enthalpyIntegral(T);
             terms.heatCapacity += w[compIdx] * cfg.cpTable[compIdx].heatCapacity(T);
         }
+    }
+
+    //! A pure component at saturation: its temperature and the molar
+    //! enthalpies of its saturated liquid and vapour.
+    struct Saturation
+    {
+        Scalar temperature;
+        Scalar liquidEnthalpy;
+        Scalar vapourEnthalpy;
+    };
+
+    //! Limit on the iterations of saturationTemperature().
+    static constexpr int maxSaturationIterations = 100;
+
+    //! Below this relative difference the liquid and vapour roots of the
+    //! cubic are one root.
+    static constexpr Scalar singleRoot = 1e-10;
+
+    /*!
+     * \brief The saturation temperature of the one component of the feed
+     *        at the pressure of fluidState, where the cubic gives that
+     *        component equal fugacities on its liquid and vapour roots.
+     *
+     * g(T) = ln(phi) on the liquid root - ln(phi) on the vapour root, in
+     * MixtureEnthalpy's closed form (for one component sum_i w_i ln(phi_i) is
+     * ln(phi)); dg/dT = (h_V - h_L) / (R T^2) by AD in T. Newton from Wilson's
+     * vapour-pressure estimate, safeguarded by a bracket: a temperature with
+     * g < 0, or with the liquid root alone, lies below the saturation
+     * temperature; one with g > 0, or with the vapour root alone, above it
+     * (one root counts as liquid where its molar volume is below the critical
+     * volume of the cubic, Z_c R T_c / p_c). Converged when the step is within
+     * 1e-10 K, or the bracket is.
+     *
+     * \return nothing at or above the critical pressure, or where the
+     *         iteration does not converge in [tLo, min(tHi, T_c)]
+     */
+    template <class FluidState>
+    static std::optional<Saturation> saturationTemperature(const FluidState& fluidState,
+                                                           const int component,
+                                                           const Scalar tLo,
+                                                           const Scalar tHi,
+                                                           const Config& cfg,
+                                                           const unsigned eosRegionIdx)
+    {
+        using BuiltIn = MixtureEnthalpy<Scalar, FluidSystem>;
+        constexpr Scalar R = Constants<Scalar>::R;
+        constexpr auto oilPhaseIdx = FluidSystem::oilPhaseIdx;
+        constexpr auto gasPhaseIdx = FluidSystem::gasPhaseIdx;
+        const Scalar pOil = getValue(fluidState.pressure(oilPhaseIdx));
+        const Scalar pGas = getValue(fluidState.pressure(gasPhaseIdx));
+        const Scalar tc = FluidSystem::criticalTemperature(component, eosRegionIdx);
+        const Scalar pc = FluidSystem::criticalPressure(component, eosRegionIdx);
+        const Scalar omega = FluidSystem::acentricFactor(component, eosRegionIdx);
+        if (!(pOil < pc) || pOil != pGas) {
+            return std::nullopt;
+        }
+        // Z_c of the cubic: 0.3074 for Peng-Robinson, 1/3 for Soave-Redlich-
+        // Kwong; the threshold only orders a one-root temperature.
+        const Scalar criticalVolume = 0.32 * R * tc / pc;
+
+        Scalar lower = tLo;
+        Scalar upper = std::min(tHi, tc);
+        if (!(lower < upper)) {
+            return std::nullopt;
+        }
+        // Wilson: ln(p / p_c) = 5.373 (1 + omega) (1 - T_c / T)
+        Scalar T = tc / (1.0 - std::log(pOil / pc) / (5.373 * (1.0 + omega)));
+        if (!(T > lower && T < upper)) {
+            T = 0.5 * (lower + upper);
+        }
+        for (int iteration = 0; iteration < maxSaturationIterations; ++iteration) {
+            SeededState state;
+            state.setPressure(oilPhaseIdx, pOil);
+            state.setPressure(gasPhaseIdx, pGas);
+            state.setTemperature(SearchEval::createVariable(T, 0));
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const Scalar w = compIdx == component ? 1.0 : 0.0;
+                state.setMoleFraction(oilPhaseIdx, compIdx, w);
+                state.setMoleFraction(gasPhaseIdx, compIdx, w);
+            }
+            typename FluidSystem::template ParameterCache<SearchEval> cache(eosRegionIdx);
+            SearchEval onLiquidRoot;
+            SearchEval onVapourRoot;
+            try {
+                onLiquidRoot = BuiltIn::phaseSumLnPhi(state, cache, oilPhaseIdx);
+                onVapourRoot = BuiltIn::phaseSumLnPhi(state, cache, gasPhaseIdx);
+            }
+            catch (const std::runtime_error&) {
+                return std::nullopt;
+            }
+            const Scalar vLiquid = cache.molarVolume(oilPhaseIdx).value();
+            const Scalar vVapour = cache.molarVolume(gasPhaseIdx).value();
+            Scalar next;
+            if (std::abs(vVapour - vLiquid) <= singleRoot * vVapour) {
+                if (vLiquid < criticalVolume) {
+                    lower = T;
+                }
+                else {
+                    upper = T;
+                }
+                next = 0.5 * (lower + upper);
+            }
+            else {
+                const Scalar g = onLiquidRoot.value() - onVapourRoot.value();
+                const Scalar slope = onLiquidRoot.derivative(0) - onVapourRoot.derivative(0);
+                if (g <= 0.0) {
+                    lower = T;
+                }
+                if (g >= 0.0) {
+                    upper = T;
+                }
+                const Scalar step = slope > 0.0 ? -g / slope : 0.0;
+                if (g == 0.0 || (slope > 0.0 && std::abs(step) <= 1e-10)) {
+                    // The answer is T, where h_L and h_V are evaluated; the
+                    // last step, within 1e-10 K, would move them by about
+                    // 1e-8 J/mol.
+                    const Scalar hIdeal = cfg.cpTable[component].enthalpyIntegral(T);
+                    return Saturation{T, hIdeal - R * T * T * onLiquidRoot.derivative(0),
+                                      hIdeal - R * T * T * onVapourRoot.derivative(0)};
+                }
+                next = T + step;
+                if (!(slope > 0.0) || !(next > lower && next < upper)) {
+                    next = 0.5 * (lower + upper);
+                }
+            }
+            if (upper - lower <= 1e-10) {
+                return std::nullopt;
+            }
+            T = next;
+        }
+        return std::nullopt;
+    }
+
+    //! A feed whose largest mole fraction is at least 1 - nearPureFeed is
+    //! started from the saturation state of that component where its
+    //! enthalpy lies in that component's two-phase region (narrow boiling).
+    static constexpr Scalar nearPureFeed = 5e-2;
+
+    //! The saturation state of the main component of a pure or near-pure
+    //! feed, with the start of the combined Newton stage there.
+    struct SaturationStart
+    {
+        Saturation saturation;
+        int component;
+        bool pure;                 //!< every other mole fraction is zero
+        Scalar liquidFraction;     //!< lever rule on the enthalpy
+        std::array<Scalar, numComponents> x{};
+        std::array<Scalar, numComponents> y{};
+    };
+
+    /*!
+     * \brief The saturation state of the main component of the feed, where
+     *        that component makes up all of it (pure) or at least
+     *        1 - nearPureFeed of it, and hSpec lies between the enthalpies
+     *        of its saturated liquid and vapour (saturationTemperature()).
+     *        The liquid fraction is the lever rule on the enthalpy,
+     *        L = (h_V - hSpec) / (h_V - h_L). A pure feed has x = y = z; a
+     *        near-pure one the compositions of Wilson's ratios at the
+     *        saturation temperature and that L, each normalised.
+     *
+     * \return nothing for another feed, at or above the critical pressure,
+     *         where hSpec lies outside (h_L, h_V), or where the saturation
+     *         temperature lies outside [tLo, tHi]
+     */
+    template <class FluidState>
+    static std::optional<SaturationStart> saturationStart(const FluidState& fluidState,
+                                                          const Scalar hSpec,
+                                                          const Scalar tLo,
+                                                          const Scalar tHi,
+                                                          const Config& cfg,
+                                                          const unsigned eosRegionIdx)
+    {
+        std::array<Scalar, numComponents> z{};
+        int component = 0;
+        int present = 0;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            z[compIdx] = getValue(fluidState.moleFraction(compIdx));
+            if (!(z[compIdx] >= 0.0)) {
+                return std::nullopt;
+            }
+            present += z[compIdx] > 0.0;
+            if (z[compIdx] > z[component]) {
+                component = compIdx;
+            }
+        }
+        const bool pure = present == 1;
+        if (!pure && !(z[component] >= 1.0 - nearPureFeed)) {
+            return std::nullopt;
+        }
+        const auto saturation = saturationTemperature(fluidState, component, tLo, tHi, cfg,
+                                                      eosRegionIdx);
+        if (!saturation || !(saturation->vapourEnthalpy > saturation->liquidEnthalpy)
+            || !(hSpec > saturation->liquidEnthalpy && hSpec < saturation->vapourEnthalpy))
+        {
+            return std::nullopt;
+        }
+        SaturationStart start{*saturation, component, pure,
+                              (saturation->vapourEnthalpy - hSpec)
+                                  / (saturation->vapourEnthalpy - saturation->liquidEnthalpy)};
+        if (pure) {
+            start.x = z;
+            start.y = z;
+            return start;
+        }
+        // Wilson's ratios at the saturation temperature.
+        const Scalar T = saturation->temperature;
+        const Scalar p = getValue(fluidState.pressure(FluidSystem::oilPhaseIdx));
+        const Scalar L = start.liquidFraction;
+        Scalar sumX = 0.0;
+        Scalar sumY = 0.0;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            const Scalar tc = FluidSystem::criticalTemperature(compIdx, eosRegionIdx);
+            const Scalar pc = FluidSystem::criticalPressure(compIdx, eosRegionIdx);
+            const Scalar omega = FluidSystem::acentricFactor(compIdx, eosRegionIdx);
+            const Scalar K = pc / p * std::exp(5.373 * (1.0 + omega) * (1.0 - tc / T));
+            start.x[compIdx] = z[compIdx] / (L + (1.0 - L) * K);
+            start.y[compIdx] = K * start.x[compIdx];
+            sumX += start.x[compIdx];
+            sumY += start.y[compIdx];
+        }
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            start.x[compIdx] /= sumX;
+            start.y[compIdx] /= sumY;
+        }
+        return start;
+    }
+
+    /*!
+     * \brief The answer for a pure feed in its two-phase region: the
+     *        saturation temperature, the liquid fraction of the lever rule,
+     *        both phases at the feed composition, each with the fugacity
+     *        coefficients of its own cubic root, and K = 1. The state's
+     *        derivatives are not set (values only, as for every stage).
+     */
+    template <class FluidState>
+    static bool setPureSplit(FluidState& fluidState,
+                             const SaturationStart& start,
+                             const unsigned eosRegionIdx)
+    {
+        using ValueType = typename FluidState::ValueType;
+        ScalarState values;
+        values.setPressure(FluidSystem::oilPhaseIdx,
+                           getValue(fluidState.pressure(FluidSystem::oilPhaseIdx)));
+        values.setPressure(FluidSystem::gasPhaseIdx,
+                           getValue(fluidState.pressure(FluidSystem::gasPhaseIdx)));
+        values.setTemperature(start.saturation.temperature);
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            values.setMoleFraction(FluidSystem::oilPhaseIdx, compIdx, start.x[compIdx]);
+            values.setMoleFraction(FluidSystem::gasPhaseIdx, compIdx, start.y[compIdx]);
+        }
+        typename FluidSystem::template ParameterCache<Scalar> cache(eosRegionIdx);
+        std::array<std::array<Scalar, numComponents>, 2> phi{};
+        try {
+            for (const auto phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                cache.updatePhase(values, phaseIdx);
+                for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                    phi[phaseIdx == FluidSystem::oilPhaseIdx ? 0 : 1][compIdx]
+                        = FluidSystem::fugacityCoefficient(values, cache, phaseIdx, compIdx);
+                }
+            }
+        }
+        catch (const std::runtime_error&) {
+            return false;
+        }
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            fluidState.setFugacityCoefficient(FluidSystem::oilPhaseIdx, compIdx,
+                                              ValueType(phi[0][compIdx]));
+            fluidState.setFugacityCoefficient(FluidSystem::gasPhaseIdx, compIdx,
+                                              ValueType(phi[1][compIdx]));
+        }
+        fluidState.setTemperature(ValueType(start.saturation.temperature));
+        fluidState.setLvalue(ValueType(start.liquidFraction));
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            fluidState.setMoleFraction(FluidSystem::oilPhaseIdx, compIdx, ValueType(start.x[compIdx]));
+            fluidState.setMoleFraction(FluidSystem::gasPhaseIdx, compIdx, ValueType(start.y[compIdx]));
+            fluidState.setKvalue(compIdx, ValueType(1.0));
+        }
+        return true;
     }
 
     /*!
