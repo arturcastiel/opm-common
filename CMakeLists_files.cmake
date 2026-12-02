@@ -743,6 +743,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_phflash.cpp
   tests/material/test_phflash_bordered.cpp
   tests/material/test_phflash_phase_state.cpp
+  tests/material/test_ptflash_certified_skip.cpp
   tests/material/test_ptflash_early_instability.cpp
   tests/material/test_ptflash_feed_one_root.cpp
   tests/material/test_ptflash_jacobian_reuse.cpp
@@ -1426,6 +1427,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/constraintsolvers/FlashStatistics.hpp
   opm/material/constraintsolvers/PHFlash.hpp
   opm/material/constraintsolvers/PTFlash.hpp
+  opm/material/constraintsolvers/PTFlashCertificate.hpp
   opm/material/constraintsolvers/PTFlashMethod.hpp
   opm/material/constraintsolvers/RachfordRice.hpp
   opm/material/constraintsolvers/SaturationPressure.hpp
