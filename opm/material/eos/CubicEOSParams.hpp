@@ -413,6 +413,25 @@ public:
         return exp(-shift * Bi);
     }
 
+    /*!
+     * \brief The pure-component parameters A_i, B_i, A_ij and the volume
+     *        translation factors of a region at a temperature and pressure,
+     *        as updatePure() computes them, in the evaluation type of the
+     *        arguments (with automatic derivatives, also their derivatives).
+     */
+    template <class Eval>
+    static void pureParameters(const Eval& temperature,
+                               const Eval& pressure,
+                               const EOSType eosType,
+                               const unsigned eosRegionIdx,
+                               std::array<Eval, numComponents>& Ai,
+                               std::array<Eval, numComponents>& Bi,
+                               std::array<std::array<Eval, numComponents>, numComponents>& aCache,
+                               std::array<Eval, numComponents>& translation)
+    {
+        computePure_(temperature, pressure, eosType, eosRegionIdx, Ai, Bi, aCache, translation);
+    }
+
 private:
 
     /*!
