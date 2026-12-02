@@ -53,8 +53,6 @@ using EOSType = Opm::CompositionalConfig::EOSType;
 
 // Rewrite the derivative-only operations (Opm::Trace::optimizeDerivatives()); off with DERIV8_PLAIN=1.
 static const bool optimize = std::getenv("DERIV8_PLAIN") == nullptr;
-// Derivatives by DenseAd on the symbolic number (DERIV8_DENSE=1) instead of the tracer's preaccumulating ones.
-static const bool dense = std::getenv("DERIV8_DENSE") != nullptr;
 
 //! The fluid system the equation of state is traced with: its component data are inputs of the generated code.
 template <int N>
@@ -70,6 +68,8 @@ struct TraceFluidSystem
 
     static inline EOSType eos = EOSType::PR;
     static inline std::array<Sym, N> M, Tc, pc, vc, shift, mys;
+    // m1 and m2 of the equation of state: inputs of the generated code (CubicEOSParams::m1(), m2() below)
+    static inline Sym m1, m2;
     static inline std::array<Sym, 5> lbc;
 
     static unsigned numEosRegions() { return 1; }
@@ -90,25 +90,30 @@ struct TraceFluidSystem
     static std::optional<Sym> omegaB(unsigned, unsigned) { notTraced(); }
 };
 
-template <int N, int numVars>
-using Eval = Opm::DenseAd::Evaluation<Sym, numVars>;
+// m1 and m2 of the traced phase are the inputs of TraceFluidSystem, whatever the equation of state: the generated
+// code serves every equation of state, which gives them at run time (the parameter cache's m1(), m2()).
+#define DERIV8_M_INPUT(N, PHASE)                                                                        \
+    namespace Opm {                                                                                     \
+    template <>                                                                                         \
+    Trace::Sym CubicEOSParams<Trace::Sym, TraceFluidSystem<N>, PHASE, Trace::Sym>::m1() const           \
+    { return TraceFluidSystem<N>::m1; }                                                                 \
+    template <>                                                                                         \
+    Trace::Sym CubicEOSParams<Trace::Sym, TraceFluidSystem<N>, PHASE, Trace::Sym>::m2() const           \
+    { return TraceFluidSystem<N>::m2; }                                                                 \
+    }
+#define DERIV8_M_INPUTS(N) DERIV8_M_INPUT(N, 0u) DERIV8_M_INPUT(N, 1u)
+DERIV8_M_INPUTS(2)
+DERIV8_M_INPUTS(3)
+DERIV8_M_INPUTS(4)
+DERIV8_M_INPUTS(5)
+DERIV8_M_INPUTS(6)
+DERIV8_M_INPUTS(7)
+DERIV8_M_INPUTS(8)
+DERIV8_M_INPUTS(9)
+DERIV8_M_INPUTS(10)
 
 // The Stiel-Thodos low-pressure viscosities depend on the temperature only; OPM keeps them per thread
 // (ViscosityModels::componentLowPressureViscosity_()). The generated code takes them as inputs.
-#define DERIV8_LBC_INPUT(N)                                                                             \
-    namespace Opm {                                                                                     \
-    template <>                                                                                         \
-    template <>                                                                                         \
-    DenseAd::Evaluation<Trace::Sym, N + 2>                                                              \
-    ViscosityModels<Trace::Sym, TraceFluidSystem<N>>::componentLowPressureViscosity_<                   \
-        DenseAd::Evaluation<Trace::Sym, N + 2>>(const DenseAd::Evaluation<Trace::Sym, N + 2>&,          \
-                                                const unsigned compIdx, const Trace::Sym,               \
-                                                const Trace::Sym, const Trace::Sym)                     \
-    {                                                                                                   \
-        return DenseAd::Evaluation<Trace::Sym, N + 2>(TraceFluidSystem<N>::mys[compIdx]);               \
-    }                                                                                                   \
-    }
-// the same for the trace on values only
 #define DERIV8_LBC_INPUT_VALUES(N)                                                                      \
     namespace Opm {                                                                                     \
     template <>                                                                                         \
@@ -129,15 +134,6 @@ DERIV8_LBC_INPUT_VALUES(7)
 DERIV8_LBC_INPUT_VALUES(8)
 DERIV8_LBC_INPUT_VALUES(9)
 DERIV8_LBC_INPUT_VALUES(10)
-DERIV8_LBC_INPUT(2)
-DERIV8_LBC_INPUT(3)
-DERIV8_LBC_INPUT(4)
-DERIV8_LBC_INPUT(5)
-DERIV8_LBC_INPUT(6)
-DERIV8_LBC_INPUT(7)
-DERIV8_LBC_INPUT(8)
-DERIV8_LBC_INPUT(9)
-DERIV8_LBC_INPUT(10)
 
 //! One phase at its temperature, pressure and composition, as the parameter cache and the equation of state read it.
 template <int N, class E>
@@ -281,6 +277,8 @@ Inputs<N> makeInputs(bool properties)
             sampleA += std::sqrt(A[i] * A[j]) / (N * N);
         }
     }
+    FS::m1 = Sym::input("m1", 1.0 + std::sqrt(2.0));
+    FS::m2 = Sym::input("m2", 1.0 - std::sqrt(2.0));
     in.A = Sym::input("A", sampleA);
     in.B = Sym::input("B", sampleB);
     in.Vm = Sym::input("Vm", 0.7 * R * T / p);
@@ -312,101 +310,29 @@ Inputs<N> makeInputs(bool properties)
     return in;
 }
 
-//! The phase of the inputs on evaluations: mole fractions in slots 0..N-1 (withComposition), the pressure in the next
-//! slot (withPressure), the molar volume of the root in the last slot; the cache holds the phase with the molar volume
-//! of the root and its derivatives by the implicit function theorem.
-template <int N, int numVars, bool withComposition, bool withPressure>
-struct TracedPhase
+static std::string signatureLnPhi(int n, bool dx, bool dp)
 {
-    using E = Eval<N, numVars>;
-    static constexpr int pressureSlot = withComposition ? N : 0;
-    static constexpr int rootSlot = numVars - 1;
-
-    TraceState<N, E> fs;
-    TraceCache<N, E> cache;
-    std::array<E, N> b; // B_i with their pressure derivatives
-
-    TracedPhase(EOSType eos, const Inputs<N>& in)
-    {
-        fs.T = E(in.T);
-        fs.p = E(in.p);
-        if constexpr (withPressure) {
-            fs.p.setDerivative(pressureSlot, 1.0);
-        }
-        for (int i = 0; i < N; ++i) {
-            fs.x[i] = E(in.x[i]);
-            if constexpr (withComposition) {
-                fs.x[i].setDerivative(i, 1.0);
-            }
-        }
-        // The pure-component parameters, with their pressure derivatives where asked for: CubicEOSParams
-        // computes them proportional to the pressure at a constant temperature (checkPureProportionalToPressure()
-        // proves it on that code before anything is traced), so d X / dp = X / p.
-        std::array<std::array<E, N>, N> a;
-        b = std::array<E, N>{};
-        const Sym perPressure = Sym(1.0) / in.p;
-        for (int i = 0; i < N; ++i) {
-            b[i] = E(in.b[i]);
-            if constexpr (withPressure) {
-                b[i].setDerivative(pressureSlot, in.b[i] * perPressure);
-            }
-            for (int j = 0; j < N; ++j) {
-                a[i][j] = E(in.a[i][j]);
-                if constexpr (withPressure) {
-                    a[i][j].setDerivative(pressureSlot, in.a[i][j] * perPressure);
-                }
-            }
-        }
-        TracePure<N, E> pure;
-        pure.set(eos, fs.T, fs.p, a, b);
-        cache.setPhase(fs, 0, pure);
-        // The values of A and B are those the parameter cache on values computed with the same operations: inputs.
-        // The mixing rule gives their derivatives.
-        E A = cache.A(0);
-        E B = cache.B(0);
-        A.setValue(in.A);
-        B.setValue(in.B);
-        cache.setMix(0, A, B);
-
-        // The root: the molar volume in its own slot, the cubic of CubicEOS at its compressibility factor, and the
-        // implicit function theorem dVm = -dF / F_Vm in every other slot.
-        using CubicEOS = Opm::CubicEOS<E, TraceFluidSystem<N>>;
-        E seeded(in.Vm);
-        seeded.setDerivative(rootSlot, 1.0);
-        cache.setMolarVolume(0, seeded);
-        const E Z = CubicEOS::template compressibilityFactor<E>(fs, cache, 0);
-        const auto c = CubicEOS::cubicCoefficients(E(cache.A(0)), E(cache.B(0)), E(cache.m1(0)), E(cache.m2(0)));
-        const E F = ((c[0] * Z + c[1]) * Z + c[2]) * Z + c[3];
-        E Vm(in.Vm);
-        for (int k = 0; k < rootSlot; ++k) {
-            Vm.setDerivative(k, -F.derivative(k) / F.derivative(rootSlot));
-        }
-        cache.setMolarVolume(0, Vm);
-    }
-};
-
-static std::string signatureLnPhi(int n, int eos, bool dx, bool dp)
-{
-    return "template <>\ninline bool lnPhi<" + std::to_string(n) + ", " + std::to_string(eos) + ", "
+    return "template <>\ninline bool lnPhi<" + std::to_string(n) + ", "
         + (dx ? "true" : "false") + ", " + (dp ? "true" : "false") + ">(\n"
         "    [[maybe_unused]] const double* x, [[maybe_unused]] const double* a,\n"
         "    [[maybe_unused]] const double* b, [[maybe_unused]] const double* s,\n"
         "    [[maybe_unused]] const double A, [[maybe_unused]] const double B,\n"
+        "    [[maybe_unused]] const double m1, [[maybe_unused]] const double m2,\n"
         "    [[maybe_unused]] const double Vm,\n"
         "    [[maybe_unused]] const double p, [[maybe_unused]] const double T,\n"
         "    [[maybe_unused]] double* lnPhi, [[maybe_unused]] double* dx, [[maybe_unused]] double* dp)\n";
 }
 
-static std::string propertiesSignature(int n, int eosIndex)
+static std::string propertiesSignature(int n)
 {
-    return "\ntemplate <>\ninline bool phaseProperties<" + std::to_string(n) + ", " + std::to_string(eosIndex)
-        + ">(\n"
+    return "\ntemplate <>\ninline bool phaseProperties<" + std::to_string(n) + ">(\n"
           "    [[maybe_unused]] const double* x, [[maybe_unused]] const double* a,\n"
           "    [[maybe_unused]] const double* b, [[maybe_unused]] const double* s,\n"
           "    [[maybe_unused]] const double* M, [[maybe_unused]] const double* Tc,\n"
           "    [[maybe_unused]] const double* pc, [[maybe_unused]] const double* vc,\n"
           "    [[maybe_unused]] const double* mys, [[maybe_unused]] const double* lbc,\n"
           "    [[maybe_unused]] const double A, [[maybe_unused]] const double B,\n"
+          "    [[maybe_unused]] const double m1, [[maybe_unused]] const double m2,\n"
           "    [[maybe_unused]] const double Vm, [[maybe_unused]] const double p,\n"
           "    [[maybe_unused]] const double T, [[maybe_unused]] double* value,\n"
           "    [[maybe_unused]] double* slope)\n{\n";
@@ -414,7 +340,10 @@ static std::string propertiesSignature(int n, int eosIndex)
 
 //! The phase of the inputs traced on values only, with the tracer's derivatives (Opm::Trace::Derivatives): mole
 //! fractions in slots 0..N-1 (withComposition), the pressure in the next slot (withPressure), the molar volume of the
-//! root in the last slot; total() adds the root's derivatives by the implicit function theorem.
+//! root in the last slot. The pure-component parameters are proportional to the pressure
+//! (checkPureProportionalToPressure()), so their part of a pressure derivative is the derivative along their scaling
+//! divided by p, which Euler's theorem gives without a sum over them (Opm::Trace::ScaleDerivatives). total() adds
+//! that part and the root's derivatives by the implicit function theorem.
 template <int N, bool withComposition, bool withPressure>
 struct ValuePhase
 {
@@ -425,10 +354,13 @@ struct ValuePhase
     TraceState<N, Sym> fs;
     TraceCache<N, Sym> cache;
     Opm::Trace::Derivatives derivatives;
+    Opm::Trace::ScaleDerivatives scaling;
+    Sym perPressure;
     std::vector<Sym> rootSlots; // d Vm in every slot but the root's
 
     ValuePhase(EOSType eos, const Inputs<N>& in)
         : derivatives(Opm::Trace::graph(), numSlots)
+        , scaling(Opm::Trace::graph())
     {
         fs.T = in.T;
         fs.p = in.p;
@@ -445,27 +377,29 @@ struct ValuePhase
         // the values of A and B are the cache's on values (inputs), their derivatives the mixing rule's
         cache.setMix(0, in.A, in.B);
 
-        // seeds: x_j, p, the pure parameters proportional to p (checkPureProportionalToPressure()), the root
+        // seeds: x_j, the pressure where it appears by itself, the root
         const auto unit = [](int k) { std::vector<Sym> d(numSlots, Sym(0.0)); d[k] = Sym(1.0); return d; };
-        const Sym perPressure = Sym(1.0) / in.p;
-        const auto alongPressure = [&](const Sym& X) {
-            std::vector<Sym> d(numSlots, Sym(0.0));
-            if constexpr (withPressure) {
-                d[pressureSlot] = X * perPressure;
-            }
-            return d;
-        };
+        const std::vector<Sym> none(numSlots, Sym(0.0));
         for (int i = 0; i < N; ++i) {
-            derivatives.seed(in.x[i], withComposition ? unit(i) : std::vector<Sym>(numSlots, Sym(0.0)));
-            derivatives.seed(in.b[i], alongPressure(in.b[i]));
-            for (int j = i; j < N; ++j) {
-                derivatives.seed(in.a[i][j], alongPressure(in.a[i][j]));
-            }
+            derivatives.seed(in.x[i], withComposition ? unit(i) : none);
         }
-        derivatives.seed(in.p, withPressure ? unit(pressureSlot) : std::vector<Sym>(numSlots, Sym(0.0)));
+        derivatives.seed(in.p, withPressure ? unit(pressureSlot) : none);
         derivatives.seed(in.Vm, unit(rootSlot));
         derivatives.seed(in.A, derivatives.of(mixA));
         derivatives.seed(in.B, derivatives.of(mixB));
+        // the scaled inputs: the pure parameters and the mixture's, which the mixing rule makes of degree 1
+        perPressure = Sym(1.0) / in.p;
+        for (int i = 0; i < N; ++i) {
+            scaling.scaled(in.b[i]);
+            for (int j = i; j < N; ++j) {
+                scaling.scaled(in.a[i][j]);
+            }
+        }
+        if (scaling.degree(mixA.id) != 1.0 || scaling.degree(mixB.id) != 1.0) {
+            throw std::logic_error("the mixing rule is not linear in the pure-component parameters");
+        }
+        scaling.scaled(in.A);
+        scaling.scaled(in.B);
 
         // the root: the cubic of CubicEOS at the compressibility factor of the molar volume, F(Vm) = 0
         cache.setMolarVolume(0, in.Vm);
@@ -473,7 +407,10 @@ struct ValuePhase
         const Sym Z = CubicEOS::template compressibilityFactor<Sym>(fs, cache, 0);
         const auto c = CubicEOS::cubicCoefficients(cache.A(0), cache.B(0), cache.m1(0), cache.m2(0));
         const Sym F = ((c[0] * Z + c[1]) * Z + c[2]) * Z + c[3];
-        const auto dF = derivatives.of(F);
+        auto dF = derivatives.of(F);
+        if constexpr (withPressure) {
+            dF[pressureSlot] = dF[pressureSlot] + scaling.of(F) * perPressure;
+        }
         const Sym perF = Sym(-1.0) / dF[rootSlot];
         rootSlots.assign(rootSlot, Sym(0.0));
         for (int k = 0; k < rootSlot; ++k) {
@@ -481,11 +418,16 @@ struct ValuePhase
         }
     }
 
-    //! The derivatives of the values in every slot but the root's, the root's derivatives included.
+    //! The derivatives of the values in every slot but the root's: the pure parameters' part of the pressure
+    //! derivative and the root's derivatives included.
     std::vector<std::vector<Sym>> total(const std::vector<Sym>& values)
     {
         auto d = derivatives.of(values);
-        for (auto& slots : d) {
+        for (std::size_t v = 0; v < values.size(); ++v) {
+            auto& slots = d[v];
+            if constexpr (withPressure) {
+                slots[pressureSlot] = slots[pressureSlot] + scaling.of(values[v]) * perPressure;
+            }
             const Sym byRoot = slots[rootSlot];
             slots.resize(rootSlot);
             for (int k = 0; k < rootSlot; ++k) {
@@ -497,7 +439,7 @@ struct ValuePhase
 };
 
 template <int N, bool dx, bool dp>
-std::string traceLnPhiValues(EOSType eos, int eosIndex, std::ostream& report)
+std::string traceLnPhiValues(EOSType eos, std::ostream& report)
 {
     Opm::Trace::Tracing tracing;
     const Inputs<N> in = makeInputs<N>(false);
@@ -537,13 +479,13 @@ std::string traceLnPhiValues(EOSType eos, int eosIndex, std::ostream& report)
     }
     Opm::Trace::EmitStats stats;
     const std::string body = Opm::Trace::emit(tracing.graph(), outputs, "    ", "return false;", &stats);
-    report << "lnPhi N=" << N << " eos=" << eosIndex << " dx=" << dx << " dp=" << dp << ": " << stats.operations
+    report << "lnPhi N=" << N << " dx=" << dx << " dp=" << dp << ": " << stats.operations
            << " operations, " << stats.statements << " temporaries, " << stats.conditions << " conditions\n";
-    return "\n" + signatureLnPhi(N, eosIndex, dx, dp) + "{\n" + body + "    return true;\n}\n";
+    return "\n" + signatureLnPhi(N, dx, dp) + "{\n" + body + "    return true;\n}\n";
 }
 
 template <int N>
-std::string tracePropertiesValues(EOSType eos, int eosIndex, std::ostream& report)
+std::string tracePropertiesValues(EOSType eos, std::ostream& report)
 {
     using FS = TraceFluidSystem<N>;
     Opm::Trace::Tracing tracing;
@@ -576,97 +518,9 @@ std::string tracePropertiesValues(EOSType eos, int eosIndex, std::ostream& repor
     }
     Opm::Trace::EmitStats stats;
     const std::string body = Opm::Trace::emit(tracing.graph(), outputs, "    ", "return false;", &stats);
-    report << "phaseProperties N=" << N << " eos=" << eosIndex << ": " << stats.operations << " operations, "
+    report << "phaseProperties N=" << N << ": " << stats.operations << " operations, "
            << stats.statements << " temporaries, " << stats.conditions << " conditions\n";
-    return propertiesSignature(N, eosIndex) + body + "    return true;\n}\n";
-}
-
-
-template <int N, bool dx, bool dp>
-std::string traceLnPhi(EOSType eos, int eosIndex, std::ostream& report)
-{
-    constexpr int numVars = (dx ? N : 0) + (dp ? 1 : 0) + 1;
-    Opm::Trace::Tracing tracing;
-    const Inputs<N> in = makeInputs<N>(false);
-    // before the cache is made: it takes the equation of state from the fluid system
-    TraceFluidSystem<N>::eos = eos;
-    TracedPhase<N, numVars, dx, dp> phase(eos, in);
-    using E = typename TracedPhase<N, numVars, dx, dp>::E;
-    std::array<E, N> lnPhi;
-    Opm::CubicEOS<E, TraceFluidSystem<N>>::computeLogFugacityCoefficients(phase.fs, phase.cache, 0, lnPhi);
-
-    std::vector<std::pair<std::string, Sym>> outputs;
-    for (int i = 0; i < N; ++i) {
-        outputs.emplace_back("lnPhi[" + std::to_string(i) + "]", lnPhi[i].value());
-    }
-    if constexpr (dx) {
-        for (int i = 0; i < N; ++i) {
-            for (int j = 0; j < N; ++j) {
-                outputs.emplace_back("dx[" + std::to_string(i * N + j) + "]", lnPhi[i].derivative(j));
-            }
-        }
-    }
-    if constexpr (dp) {
-        // the fluid system multiplies the coefficient by the volume translation factor of CubicEOSParams
-        using Params = Opm::CubicEOSParams<E, TraceFluidSystem<N>, 0, E>;
-        for (int i = 0; i < N; ++i) {
-            const E lnTranslation = log(Params::translationFactor(TraceFluidSystem<N>::shift[i], phase.b[i]));
-            outputs.emplace_back("dp[" + std::to_string(i) + "]",
-                                 (lnPhi[i] + lnTranslation).derivative(TracedPhase<N, numVars, dx, dp>::pressureSlot));
-        }
-    }
-    std::vector<char> isValue(outputs.size(), 0);
-    std::fill(isValue.begin(), isValue.begin() + N, 1);
-    if (optimize) {
-        Opm::Trace::optimizeDerivatives(tracing.graph(), outputs, isValue);
-    }
-    Opm::Trace::EmitStats stats;
-    const std::string body = Opm::Trace::emit(tracing.graph(), outputs, "    ", "return false;", &stats);
-    report << "lnPhi N=" << N << " eos=" << eosIndex << " dx=" << dx << " dp=" << dp << ": " << stats.operations
-        << " operations, " << stats.statements << " temporaries, " << stats.conditions << " conditions\n";
-    return "\n" + signatureLnPhi(N, eosIndex, dx, dp) + "{\n" + body + "    return true;\n}\n";
-}
-
-template <int N>
-std::string traceProperties(EOSType eos, int eosIndex, std::ostream& report)
-{
-    constexpr int numVars = N + 2;
-    using FS = TraceFluidSystem<N>;
-    Opm::Trace::Tracing tracing;
-    const Inputs<N> in = makeInputs<N>(true);
-    TraceFluidSystem<N>::eos = eos;
-    TracedPhase<N, numVars, true, true> phase(eos, in);
-    using E = typename TracedPhase<N, numVars, true, true>::E;
-    const auto& fs = phase.fs;
-    auto& cache = phase.cache;
-
-    // GenericOilGasWaterFluidSystem::density() and viscosity(), and the flash model's compressibility factor
-    const E Vc = cache.correctedMolarVolume(0);
-    const E Z = Opm::CubicEOS<E, FS>::template compressibilityFactor<E>(fs, cache, 0);
-    const E rho = fs.averageMolarMass(0) / Vc;
-    const E molarDensity = rho / fs.averageMolarMass(0);
-    const E mu = Opm::ViscosityModels<Sym, FS>::LBCWithMolarDensity(fs, molarDensity, 0u, 0u);
-
-    std::vector<std::pair<std::string, Sym>> outputs;
-    const std::array<const E*, 4> properties = {&Vc, &Z, &rho, &mu};
-    for (int q = 0; q < 4; ++q) {
-        outputs.emplace_back("value[" + std::to_string(q) + "]", properties[q]->value());
-    }
-    for (int q = 0; q < 4; ++q) {
-        for (int j = 0; j <= N; ++j) {
-            outputs.emplace_back("slope[" + std::to_string(q * (N + 1) + j) + "]", properties[q]->derivative(j));
-        }
-    }
-    std::vector<char> isValue(outputs.size(), 0);
-    std::fill(isValue.begin(), isValue.begin() + 4, 1);
-    if (optimize) {
-        Opm::Trace::optimizeDerivatives(tracing.graph(), outputs, isValue);
-    }
-    Opm::Trace::EmitStats stats;
-    const std::string body = Opm::Trace::emit(tracing.graph(), outputs, "    ", "return false;", &stats);
-    report << "phaseProperties N=" << N << " eos=" << eosIndex << ": " << stats.operations << " operations, "
-        << stats.statements << " temporaries, " << stats.conditions << " conditions\n";
-    return propertiesSignature(N, eosIndex) + body + "    return true;\n}\n";
+    return propertiesSignature(N) + body + "    return true;\n}\n";
 }
 
 
@@ -745,10 +599,6 @@ bool checkPureProportionalToPressure(std::ostream& report)
     return true;
 }
 
-// The equations of state, as the index the generated functions take: m1 and m2 are constants of the code.
-static const std::array<std::pair<EOSType, const char*>, 3> eosTypes
-    = {{{EOSType::PR, "PR (and PRCORR)"}, {EOSType::RK, "RK"}, {EOSType::SRK, "SRK"}}};
-
 template <int N>
 void generate(std::ostream& out, std::ostream& report)
 {
@@ -757,23 +607,12 @@ void generate(std::ostream& out, std::ostream& report)
                                  "pressure; the generated code has to take their pressure derivatives as inputs");
     }
     out << "\ntemplate <>\ninline constexpr bool available<" << N << "> = true;\n";
-    for (int e = 0; e < static_cast<int>(eosTypes.size()); ++e) {
-        const EOSType eos = eosTypes[e].first;
-        if (dense) {
-            out << traceLnPhi<N, false, false>(eos, e, report);
-            out << traceLnPhi<N, true, false>(eos, e, report);
-            out << traceLnPhi<N, false, true>(eos, e, report);
-            out << traceLnPhi<N, true, true>(eos, e, report);
-            out << traceProperties<N>(eos, e, report);
-        }
-        else {
-            out << traceLnPhiValues<N, false, false>(eos, e, report);
-            out << traceLnPhiValues<N, true, false>(eos, e, report);
-            out << traceLnPhiValues<N, false, true>(eos, e, report);
-            out << traceLnPhiValues<N, true, true>(eos, e, report);
-            out << tracePropertiesValues<N>(eos, e, report);
-        }
-    }
+    // m1 and m2 are inputs: one trace serves every equation of state (the sample's is PR)
+    out << traceLnPhiValues<N, false, false>(EOSType::PR, report);
+    out << traceLnPhiValues<N, true, false>(EOSType::PR, report);
+    out << traceLnPhiValues<N, false, true>(EOSType::PR, report);
+    out << traceLnPhiValues<N, true, true>(EOSType::PR, report);
+    out << tracePropertiesValues<N>(EOSType::PR, report);
 }
 
 static const char* header = R"(// -*- mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*-
@@ -815,11 +654,11 @@ static const char* header = R"(// -*- mode: C++; tab-width: 4; indent-tabs-mode:
  * operations are shared. A function returns false where the C++ takes
  * another path than the traced one.
  *
- * lnPhi<N, eos, withComposition, withPressure>() and phaseProperties<N, eos>():
- * eos 0 is PR (and PRCORR), 1 RK, 2 SRK. Inputs: the mole fractions x of the
- * phase, A_ij (a, row-major) and B_i (b) of its pure components, their volume
- * shifts s, the mixture parameters A and B and the molar volume Vm of its
- * root as the parameter cache computes them on values, the pressure p and the
+ * lnPhi<N, withComposition, withPressure>() and phaseProperties<N>(): inputs
+ * the mole fractions x of the phase, A_ij (a, row-major) and B_i (b) of its
+ * pure components, their volume shifts s, the mixture parameters A and B, m1
+ * and m2 of the equation of state and the molar volume Vm of its root as the
+ * parameter cache computes them on values, the pressure p and the
  * temperature T; for the properties also the molar masses M [kg/mol], critical
  * temperatures Tc [K], pressures pc [Pa] and volumes vc [m3/kmol], the
  * low-pressure viscosities mys of the LBC correlation and its coefficients
@@ -845,15 +684,15 @@ namespace Opm::EosKernels {
 template <int numComponents>
 inline constexpr bool available = false;
 
-template <int numComponents, int eos, bool withComposition, bool withPressure>
+template <int numComponents, bool withComposition, bool withPressure>
 bool lnPhi(const double* x, const double* a, const double* b, const double* s, double A, double B,
-           double Vm, double p, double T, double* lnPhi, double* dx, double* dp);
+           double m1, double m2, double Vm, double p, double T, double* lnPhi, double* dx, double* dp);
 
-template <int numComponents, int eos>
+template <int numComponents>
 bool phaseProperties(const double* x, const double* a, const double* b, const double* s,
-                     const double* M, const double* Tc,
-                     const double* pc, const double* vc, const double* mys, const double* lbc,
-                     double A, double B, double Vm, double p, double T, double* value, double* slope);
+                     const double* M, const double* Tc, const double* pc, const double* vc,
+                     const double* mys, const double* lbc, double A, double B, double m1, double m2,
+                     double Vm, double p, double T, double* value, double* slope);
 )";
 
 int main(int argc, char** argv)

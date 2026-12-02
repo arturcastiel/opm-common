@@ -1058,18 +1058,6 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             }
         };
 
-        //! The index of an equation of state in EosKernels: m1 and m2 are constants there.
-        static int eosKernelIndex_(const EOSType type)
-        {
-            switch (type) {
-            case EOSType::PR:
-            case EOSType::PRCORR: return 0;
-            case EOSType::RK: return 1;
-            case EOSType::SRK: return 2;
-            default: return -1;
-            }
-        }
-
 #if OPM_EOS_DERIVATIVES == 1
         //! fugacityCoefficientsAndDerivatives() from the code generated from the
         //! C++ (EosKernels.hpp) where the phase takes the traced path; false
@@ -1084,7 +1072,6 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
         {
             constexpr int n = numComponents;
             const unsigned eosRegionIdx = paramCache.eosRegionIndex();
-            const int eos = eosKernelIndex_(eosType(eosRegionIdx));
             std::array<Scalar, n> x, b, s, lnPhi, dp;
             std::array<Scalar, n * n> a, dx;
             for (unsigned i = 0; i < n; ++i) {
@@ -1101,32 +1088,30 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             const Scalar A = paramCache.A(phaseIdx);
             const Scalar B = paramCache.B(phaseIdx);
             // the root above the covolume and the volume floor (CubicEOS throws or floors there)
-            if (eos < 0 || !(Vm > CubicEOS::minMolarVolume)
-                || !(p * Vm / (Constants<Scalar>::R * T) > paramCache.B(phaseIdx))) {
+            if (!(Vm > CubicEOS::minMolarVolume) || !(p * Vm / (Constants<Scalar>::R * T) > B)) {
                 return false;
             }
             const bool withComposition = lnPhiDerivatives != nullptr;
             const bool withPressure = lnPhiPressureDerivatives != nullptr;
-            const auto kernel = [&](auto eosTag) {
-                constexpr int e = decltype(eosTag)::value;
-                if (withComposition && withPressure) {
-                    return EosKernels::lnPhi<n, e, true, true>(x.data(), a.data(), b.data(), s.data(), A, B, Vm, p, T,
-                                                               lnPhi.data(), dx.data(), dp.data());
-                }
-                if (withComposition) {
-                    return EosKernels::lnPhi<n, e, true, false>(x.data(), a.data(), b.data(), s.data(), A, B, Vm, p, T,
-                                                                lnPhi.data(), dx.data(), dp.data());
-                }
-                if (withPressure) {
-                    return EosKernels::lnPhi<n, e, false, true>(x.data(), a.data(), b.data(), s.data(), A, B, Vm, p, T,
-                                                                lnPhi.data(), dx.data(), dp.data());
-                }
-                return EosKernels::lnPhi<n, e, false, false>(x.data(), a.data(), b.data(), s.data(), A, B, Vm, p, T,
-                                                             lnPhi.data(), dx.data(), dp.data());
-            };
-            const bool traced = eos == 0 ? kernel(std::integral_constant<int, 0>{})
-                              : eos == 1 ? kernel(std::integral_constant<int, 1>{})
-                                         : kernel(std::integral_constant<int, 2>{});
+            const Scalar m1 = paramCache.m1(phaseIdx);
+            const Scalar m2 = paramCache.m2(phaseIdx);
+            bool traced;
+            if (withComposition && withPressure) {
+                traced = EosKernels::lnPhi<n, true, true>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                          Vm, p, T, lnPhi.data(), dx.data(), dp.data());
+            }
+            else if (withComposition) {
+                traced = EosKernels::lnPhi<n, true, false>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                           Vm, p, T, lnPhi.data(), dx.data(), dp.data());
+            }
+            else if (withPressure) {
+                traced = EosKernels::lnPhi<n, false, true>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                           Vm, p, T, lnPhi.data(), dx.data(), dp.data());
+            }
+            else {
+                traced = EosKernels::lnPhi<n, false, false>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                            Vm, p, T, lnPhi.data(), dx.data(), dp.data());
+            }
             if (!traced) {
                 return false;
             }
@@ -1168,11 +1153,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             else {
                 constexpr int n = numComponents;
                 const unsigned eosRegionIdx = paramCache.eosRegionIndex();
-                const int eos = eosKernelIndex_(eosType(eosRegionIdx));
                 const Scalar T = scalarValue(fluidState.temperature(phaseIdx));
                 const Scalar p = scalarValue(fluidState.pressure(phaseIdx));
                 const Scalar Vm = paramCache.molarVolume(phaseIdx);
-                if (eos < 0 || !(Vm > CubicEOS::minMolarVolume)
+                if (!(Vm > CubicEOS::minMolarVolume)
                     || !(p * Vm / (Constants<Scalar>::R * T) > paramCache.B(phaseIdx))) {
                     return false;
                 }
@@ -1192,17 +1176,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                     }
                 }
                 std::array<Scalar, numPhaseProperties * (n + 1)> slope;
-                const auto kernel = [&](auto eosTag) {
-                    constexpr int e = decltype(eosTag)::value;
-                    return EosKernels::phaseProperties<n, e>(
-                        x.data(), a.data(), b.data(), s.data(), M.data(),
-                        Tc.data(), pc.data(), vc.data(), mys.data(), lbcCoefficients().data(),
-                        paramCache.A(phaseIdx), paramCache.B(phaseIdx), Vm, p, T,
-                        values.data(), slope.data());
-                };
-                const bool traced = eos == 0 ? kernel(std::integral_constant<int, 0>{})
-                                  : eos == 1 ? kernel(std::integral_constant<int, 1>{})
-                                             : kernel(std::integral_constant<int, 2>{});
+                const bool traced = EosKernels::phaseProperties<n>(
+                    x.data(), a.data(), b.data(), s.data(), M.data(), Tc.data(), pc.data(), vc.data(),
+                    mys.data(), lbcCoefficients().data(), paramCache.A(phaseIdx), paramCache.B(phaseIdx),
+                    paramCache.m1(phaseIdx), paramCache.m2(phaseIdx), Vm, p, T, values.data(), slope.data());
                 // the translated volume is positive where correctedMolarVolume() does not throw
                 if (!traced || !(values[correctedMolarVolumeIdx] > 0.0)) {
                     return false;

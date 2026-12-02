@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -446,6 +447,89 @@ private:
             for (int k = 0; k < n_; ++k) d[k] = d[k] + coefficient * ds[k];
         }
         return d;
+    }
+};
+
+//! The derivative of traced values along a scaling of some inputs, by Euler's theorem where it applies: with the
+//! inputs of degree 1 (scaled by lambda) and every other input of degree 0, a node homogeneous of degree d (sums of
+//! equal degrees, products, quotients, square roots and constant powers of homogeneous nodes) has the derivative
+//! d * value along the scaling at lambda = 1, with no sum over the scaled inputs. Only the other nodes (a logarithm of
+//! a sum of different degrees, ...) are differentiated, from their arguments.
+class ScaleDerivatives
+{
+public:
+    explicit ScaleDerivatives(Graph& g) : g_(g) {}
+
+    //! Inputs (or nodes taken as inputs) of degree 1; every other input has degree 0.
+    void scaled(const Sym& node) { if (!node.isConstant()) degree_[node.id] = 1.0; }
+
+    //! The degree of a node; NaN where it is not homogeneous.
+    double degree(int id)
+    {
+        const auto it = degree_.find(id);
+        if (it != degree_.end()) return it->second;
+        const Node& n = g_.nodes[id];
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        double d = 0.0;
+        switch (n.op) {
+        case Op::Const: case Op::Input: d = 0.0; break;
+        case Op::Add: case Op::Sub: { const double x = degree(n.a), y = degree(n.b); d = (x == y) ? x : nan; break; }
+        case Op::Mul: d = degree(n.a) + degree(n.b); break;
+        case Op::Div: d = degree(n.a) - degree(n.b); break;
+        case Op::Neg: d = degree(n.a); break;
+        case Op::Sqrt: d = 0.5 * degree(n.a); break;
+        case Op::PowC: d = n.c * degree(n.a); break;
+        case Op::Exp: case Op::Log: d = degree(n.a) == 0.0 ? 0.0 : nan; break;
+        case Op::Pow: d = (degree(n.a) == 0.0 && degree(n.b) == 0.0) ? 0.0 : nan; break;
+        }
+        return degree_[id] = d;
+    }
+
+    //! The derivative of a value along the scaling.
+    Sym of(const Sym& value)
+    {
+        if (value.isConstant()) return Sym(0.0);
+        return derivative_(value.id);
+    }
+
+private:
+    Graph& g_;
+    std::map<int, double> degree_;
+    std::map<int, Sym> derivative_cache_;
+
+    Sym value_(int id) const { return Sym(id, g_.nodes[id].v, true); }
+
+    Sym derivative_(int id)
+    {
+        const auto it = derivative_cache_.find(id);
+        if (it != derivative_cache_.end()) return it->second;
+        const double d = degree(id);
+        Sym result;
+        if (d == d) {
+            result = (d == 0.0) ? Sym(0.0) : value_(id) * Sym(d);
+        }
+        else {
+            const Node n = g_.nodes[id];
+            const Sym v = value_(id), a = value_(n.a);
+            switch (n.op) {
+            case Op::Add: result = derivative_(n.a) + derivative_(n.b); break;
+            case Op::Sub: result = derivative_(n.a) - derivative_(n.b); break;
+            case Op::Mul: result = derivative_(n.a) * value_(n.b) + a * derivative_(n.b); break;
+            case Op::Div: result = (derivative_(n.a) - v * derivative_(n.b)) / value_(n.b); break;
+            case Op::Neg: result = -derivative_(n.a); break;
+            case Op::Exp: result = v * derivative_(n.a); break;
+            case Op::Log:
+                result = g_.nodes[n.a].op == Op::Exp ? derivative_(g_.nodes[n.a].a) : derivative_(n.a) / a;
+                break;
+            case Op::Sqrt: result = derivative_(n.a) * (Sym(0.5) / v); break;
+            case Op::PowC: result = derivative_(n.a) * ((v / a) * Sym(n.c)); break;
+            case Op::Pow:
+                result = derivative_(n.a) * ((v / a) * value_(n.b)) + derivative_(n.b) * (log(a) * v);
+                break;
+            default: break;
+            }
+        }
+        return derivative_cache_[id] = result;
     }
 };
 
