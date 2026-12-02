@@ -1250,8 +1250,12 @@ BOOST_AUTO_TEST_CASE(TwoPhaseSplitF2)
     // Two-phase states carried from near and far: the split and the
     // temperature are solved for together, to the state that the bracket
     // search alone finds, phases included. Near-pure CO2 at 70 bar is close
-    // to its critical point; from these starts the combined iteration ends
-    // with the two phases exchanged.
+    // to its critical point; from 324.75 K the combined iteration ends with
+    // the two phases exchanged. Which start does so is a matter of the path
+    // of the iteration: from 318.75 K to 298.574332 K it did with a heat
+    // capacity by a forward difference in temperature, but not with the
+    // exact one (neither did 318.5 K, the start 319 K is solved without the
+    // exchange).
     struct Case
     {
         double pressure;
@@ -1269,7 +1273,7 @@ BOOST_AUTO_TEST_CASE(TwoPhaseSplitF2)
     for (const auto& [pressure, z, Tstar, starts] : {Case{50e5, f2Z, 300., around(300.)},
                                                      Case{50e5, f2Z, 380., around(380.)},
                                                      Case{70e5, nearCO2, 297.5, {324.75}},
-                                                     Case{70e5, nearCO2, 298.574332, {318.75}}}) {
+                                                     Case{70e5, nearCO2, 298.574332, {319.0}}}) {
         const double hSpec = enthalpyF2(pressure, Tstar, z);
         auto reference = makeInitialState<FluidSystemF2, EvaluationF2>(pressure, Tstar, z);
         BOOST_REQUIRE(PhFlashF2::solve(reference, hSpec, bracketOnly, PTFlashMethod::Ssi,
