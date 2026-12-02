@@ -31,6 +31,11 @@
  * against the C++ on values, at many random
  * states of fluids of 2, 3 and 6 components, for every equation of state:
  * a change of the C++ that the generated code does not follow fails here.
+ *
+ * The temperature derivatives (phaseTemperatureDerivatives()): d ln phi_i/dT
+ * and dS/dT of S = sum_i x_i ln phi_i of MixtureEnthalpy against automatic
+ * differentiation, the derivatives of dS/dT in x, p and T against central
+ * differences of that (with Richardson extrapolation).
  */
 #include "config.h"
 
@@ -38,6 +43,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include <opm/material/Constants.hpp>
+#include <opm/material/constraintsolvers/MixtureEnthalpy.hpp>
 #include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/densead/Math.hpp>
 #include <opm/material/fluidstates/CompositionalFluidState.hpp>
@@ -100,8 +106,119 @@ void setUp()
 struct Largest
 {
     Scalar lnPhi = 0, lnPhiComposition = 0, lnPhiPressure = 0, value = 0, slope = 0;
-    long phases = 0, properties = 0;
+    Scalar temperature = 0, secondOrder = 0;
+    long phases = 0, properties = 0, temperatureStates = 0, secondOrderChecks = 0;
 };
+
+// The gradient of S = sum_i x_i ln phi_i (MixtureEnthalpy's closed form) in (x, p, T) and d ln phi_i/dT, by
+// automatic differentiation of the C++ at a state of the phase; false where the C++ throws.
+template <int N>
+bool temperatureByAd(const std::array<Scalar, N>& x, const Scalar p, const Scalar T, const unsigned phaseIdx,
+                     std::array<Scalar, N + 2>& sumSlopes, std::array<Scalar, N>& lnPhiSlopes)
+{
+    using FS = FluidSystem<N>;
+    using Eval = Opm::DenseAd::Evaluation<Scalar, N + 2>;
+    Opm::CompositionalFluidState<Eval, FS> ad;
+    ad.setPressure(phaseIdx, Eval::createVariable(p, N));
+    ad.setTemperature(Eval::createVariable(T, N + 1));
+    for (int c = 0; c < N; ++c) {
+        ad.setMoleFraction(phaseIdx, c, Eval::createVariable(x[c], c));
+    }
+    typename FS::template ParameterCache<Eval> cache(0);
+    try {
+        cache.updatePhase(ad, phaseIdx);
+    }
+    catch (const Opm::NumericalProblem&) {
+        return false;
+    }
+    const Eval S = Opm::MixtureEnthalpy<Scalar, FS>::phaseSumLnPhiOfCache(ad, cache, phaseIdx);
+    for (int k = 0; k < N + 2; ++k) {
+        sumSlopes[k] = S.derivative(k);
+    }
+    for (int i = 0; i < N; ++i) {
+        lnPhiSlopes[i] = log(FS::fugacityCoefficient(ad, cache, phaseIdx, i)).derivative(N + 1);
+    }
+    return true;
+}
+
+// The derivatives of dS/dT in x_j, p and T (slot k of temperatureByAd()) by central differences of dS/dT from
+// automatic differentiation, with steps h and 2h combined by Richardson extrapolation; false where a state of the
+// stencil cannot be evaluated or the forward and backward differences disagree (the root changes inside it).
+template <int N>
+bool secondOrderByDifferences(std::array<Scalar, N> x, Scalar p, Scalar T, const unsigned phaseIdx, const int k,
+                              const Scalar h, Scalar& derivative)
+{
+    std::array<Scalar, N + 2> sumSlopes;
+    std::array<Scalar, N> lnPhiSlopes;
+    const auto dSdT = [&](const Scalar shift, Scalar& value) {
+        std::array<Scalar, N> xs = x;
+        Scalar ps = p, Ts = T;
+        (k < N ? xs[k] : (k == N ? ps : Ts)) += shift;
+        if (!temperatureByAd<N>(xs, ps, Ts, phaseIdx, sumSlopes, lnPhiSlopes)) {
+            return false;
+        }
+        value = sumSlopes[N + 1];
+        return true;
+    };
+    Scalar m2, m1, c0, p1, p2;
+    if (!dSdT(-2 * h, m2) || !dSdT(-h, m1) || !dSdT(0.0, c0) || !dSdT(h, p1) || !dSdT(2 * h, p2)) {
+        return false;
+    }
+    const Scalar forward = (p1 - c0) / h, backward = (c0 - m1) / h;
+    if (!(std::abs(forward - backward) <= 1e-3 * std::max(std::abs(forward), std::abs(backward)))) {
+        return false;
+    }
+    derivative = (4.0 * (p1 - m1) / (2 * h) - (p2 - m2) / (4 * h)) / 3.0;
+    return true;
+}
+
+// The fluid system's temperature derivatives of a phase against automatic differentiation and differences.
+template <int N>
+void compareTemperatureDerivatives(const std::array<Scalar, N>& x, const Scalar p, const Scalar T,
+                                   const unsigned phaseIdx,
+                                   const typename FluidSystem<N>::PhaseTemperatureDerivatives& traced,
+                                   Largest& largest)
+{
+    std::array<Scalar, N + 2> sumSlopes;
+    std::array<Scalar, N> lnPhiSlopes;
+    if (!temperatureByAd<N>(x, p, T, phaseIdx, sumSlopes, lnPhiSlopes)) {
+        return;
+    }
+    ++largest.temperatureStates;
+    // dimensionless ln phi and S: a temperature derivative on the scale 1 / T
+    for (int i = 0; i < N; ++i) {
+        const Scalar difference = std::abs(traced.lnPhi[i] - lnPhiSlopes[i])
+                                / std::max(std::abs(lnPhiSlopes[i]), 1.0 / T);
+        largest.temperature = std::max(largest.temperature, difference);
+        BOOST_CHECK_SMALL(difference, 1e-8);
+    }
+    const Scalar dSdT = sumSlopes[N + 1];
+    const Scalar difference = std::abs(traced.sumLnPhi - dSdT) / std::max(std::abs(dSdT), 1.0 / T);
+    largest.temperature = std::max(largest.temperature, difference);
+    BOOST_CHECK_SMALL(difference, 1e-8);
+
+    Scalar compositionScale = 1.0 / T;
+    for (int j = 0; j < N; ++j) {
+        compositionScale = std::max(compositionScale, std::abs(traced.sumLnPhiSlopes[j]));
+    }
+    for (int k = 0; k < N + 2; ++k) {
+        if (k < N && x[k] < 1e-4) {
+            continue;
+        }
+        const Scalar h = k < N ? 1e-4 * x[k] : (k == N ? 1e-4 * p : 1e-4 * T);
+        Scalar reference;
+        if (!secondOrderByDifferences<N>(x, p, T, phaseIdx, k, h, reference)) {
+            continue;
+        }
+        ++largest.secondOrderChecks;
+        const Scalar scale = k < N ? compositionScale
+                                   : std::max({std::abs(reference), std::abs(dSdT) / (k == N ? p : T),
+                                               1.0 / (T * (k == N ? p : T))});
+        const Scalar d = std::abs(traced.sumLnPhiSlopes[k] - reference) / scale;
+        largest.secondOrder = std::max(largest.secondOrder, d);
+        BOOST_CHECK_SMALL(d, 1e-6);
+    }
+}
 
 // One phase at a random state: the fluid system's slopes against automatic
 // differentiation in the phase's mole fractions and pressure.
@@ -180,6 +297,11 @@ void comparePhase(std::mt19937& random, unsigned phaseIdx, Largest& largest)
         BOOST_CHECK_SMALL(difference, 1e-8);
     }
 
+    typename FS::PhaseTemperatureDerivatives temperature;
+    if (FS::phaseTemperatureDerivatives(fs, cache, phaseIdx, temperature)) {
+        compareTemperatureDerivatives<N>(x, p, T, phaseIdx, temperature, largest);
+    }
+
     typename FS::PhasePropertyValues values;
     typename FS::PhasePropertySlopes slopes;
     if (!FS::phasePropertyDerivatives(fs, cache, phaseIdx, values, slopes)) {
@@ -228,10 +350,15 @@ void compareFluid(const int statesPerEos)
                            << " phases, " << largest.properties << " with generated properties; largest relative "
                            "differences: ln phi " << largest.lnPhi << ", d/dx " << largest.lnPhiComposition
                            << ", p d/dp " << largest.lnPhiPressure << ", properties " << largest.value
-                           << ", their slopes " << largest.slope);
+                           << ", their slopes " << largest.slope << "; " << largest.temperatureStates
+                           << " with temperature derivatives: d/dT " << largest.temperature << ", "
+                           << largest.secondOrderChecks << " second derivatives against differences "
+                           << largest.secondOrder);
         // the comparison does not pass by leaving most states out
         BOOST_CHECK_GT(largest.phases, statesPerEos);
         BOOST_CHECK_GT(largest.properties, largest.phases / 2);
+        BOOST_CHECK_GT(largest.temperatureStates, largest.phases / 2);
+        BOOST_CHECK_GT(largest.secondOrderChecks, largest.temperatureStates * N);
     }
 }
 

@@ -14,6 +14,10 @@
 // pressure: the generator checks it on CubicEOSParams::updatePure() with automatic differentiation
 // (checkPureProportionalToPressure()) and stops where it does not hold; their part of a pressure derivative then
 // follows from Euler's theorem (Opm::Trace::ScaleDerivatives), with no sum over them.
+//   - the temperature derivatives of ln phi_i and of S = sum_i x_i ln phi_i in the closed form of MixtureEnthalpy
+//     (phaseSumLnPhiOfCache()), whose -R T^2 dS/dT is the residual enthalpy of the phase, and the derivatives of dS/dT
+//     in the mole fractions, the pressure and the temperature (the heat capacity and the enthalpy's partials of the
+//     isenthalpic flash), by two passes of the tracer's derivatives (traceTemperatureDerivatives()).
 //
 // Inputs of the generated functions: the phase's mole fractions x, the pure-component parameters A_ij (a, row-major)
 // and B_i (b) and the volume shifts s, the mixture parameters A, B, m1 and m2 of the equation of state and the molar
@@ -35,6 +39,7 @@
 #include <opm/material/densead/Math.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
 #include <opm/material/eos/CubicEOSParams.hpp>
+#include <opm/material/constraintsolvers/MixtureEnthalpy.hpp>
 #include <opm/material/fluidsystems/PTFlashParameterCache.hpp>
 #include <opm/material/viscositymodels/ViscosityModels.hpp>
 #include <opm/input/eclipse/EclipseState/Compositional/CompositionalConfig.hpp>
@@ -529,6 +534,157 @@ std::string tracePropertiesValues(EOSType eos, std::ostream& report)
 
 
 //! A fluid system of random components, for checking a property of CubicEOSParams on plain numbers.
+static std::string temperatureSignature(int n)
+{
+    return "\ntemplate <>\ninline bool temperatureDerivatives<" + std::to_string(n) + ">(\n"
+          "    [[maybe_unused]] const double* x, [[maybe_unused]] const double* a,\n"
+          "    [[maybe_unused]] const double* aT, [[maybe_unused]] const double* aTT,\n"
+          "    [[maybe_unused]] const double* b, [[maybe_unused]] const double* bT,\n"
+          "    [[maybe_unused]] const double* bTT, [[maybe_unused]] const double* s,\n"
+          "    [[maybe_unused]] const double A, [[maybe_unused]] const double B,\n"
+          "    [[maybe_unused]] const double m1, [[maybe_unused]] const double m2,\n"
+          "    [[maybe_unused]] const double Vm, [[maybe_unused]] const double p,\n"
+          "    [[maybe_unused]] const double T, [[maybe_unused]] double* lnPhi,\n"
+          "    [[maybe_unused]] double* dLnPhiDT, [[maybe_unused]] double* dSdT)\n{\n";
+}
+
+/*!
+ * The phase of the inputs with the temperature as a variable: ln phi_i and S = sum_i x_i ln phi_i in the closed form
+ * of MixtureEnthalpy (phaseSumLnPhiOfCache(), whose -R T^2 dS/dT is the residual enthalpy of the phase). The
+ * pure-component parameters A_ij and B_i enter with their first and second temperature derivatives (inputs aT, aTT,
+ * bT, bTT, which the caller takes from CubicEOSParams), and their pressure derivatives as X / p
+ * (checkPureProportionalToPressure(); so are those of their temperature derivatives).
+ *
+ * Two passes of the tracer's derivatives. The first, in (T, Vm): d ln phi_i/dT and dS/dT at a fixed pressure and
+ * composition, the root's dVm/dT = -F_T / F_V by the implicit function theorem on the cubic F of CubicEOS. The second
+ * differentiates dS/dT, a traced value like any other (the root's dVm/dT included), in (x, p, T, Vm), with the
+ * root's derivatives in x and p the same way: d2S/dT2, d2S/dT dp and d2S/dT dx_j exactly, without a difference.
+ *
+ * Outputs: lnPhi[i] (without the volume translation, as lnPhi()), dLnPhiDT[i] of the translated coefficient,
+ * dSdT[0] = dS/dT, dSdT[1 + j] its derivative in x_j, dSdT[1 + N] in p, dSdT[2 + N] in T.
+ */
+template <int N>
+std::string traceTemperatureDerivatives(EOSType eos, std::ostream& report)
+{
+    using FS = TraceFluidSystem<N>;
+    Opm::Trace::Tracing tracing;
+    const Inputs<N> in = makeInputs<N>(false);
+    FS::eos = eos;
+    // the temperature derivatives of the pure-component parameters (the sample's decide no comparison)
+    std::array<std::array<Sym, N>, N> aT, aTT;
+    std::array<Sym, N> bT, bTT;
+    const double sampleT = in.T.v;
+    for (int i = 0; i < N; ++i) {
+        const std::string at = "[" + std::to_string(i) + "]";
+        bT[i] = Sym::input("bT" + at, -in.b[i].v / sampleT);
+        bTT[i] = Sym::input("bTT" + at, 2.0 * in.b[i].v / (sampleT * sampleT));
+        for (int j = i; j < N; ++j) {
+            const std::string atij = "[" + std::to_string(i * N + j) + "]";
+            aT[i][j] = aT[j][i] = Sym::input("aT" + atij, -1.5 * in.a[i][j].v / sampleT);
+            aTT[i][j] = aTT[j][i] = Sym::input("aTT" + atij, 3.75 * in.a[i][j].v / (sampleT * sampleT));
+        }
+    }
+
+    TraceState<N, Sym> fs;
+    fs.T = in.T;
+    fs.p = in.p;
+    for (int i = 0; i < N; ++i) {
+        fs.x[i] = in.x[i];
+    }
+    TracePure<N, Sym> pure;
+    pure.set(eos, fs.T, fs.p, in.a, in.b);
+    TraceCache<N, Sym> cache;
+    cache.setPhase(fs, 0, pure);
+    const Sym mixA = cache.A(0);
+    const Sym mixB = cache.B(0);
+    // the values of A and B are the cache's on values (inputs), their derivatives the mixing rule's
+    cache.setMix(0, in.A, in.B);
+    cache.setMolarVolume(0, in.Vm);
+    using CubicEOS = Opm::CubicEOS<Sym, FS>;
+    const Sym Z = CubicEOS::template compressibilityFactor<Sym>(fs, cache, 0);
+    const auto c = CubicEOS::cubicCoefficients(cache.A(0), cache.B(0), cache.m1(0), cache.m2(0));
+    const Sym F = ((c[0] * Z + c[1]) * Z + c[2]) * Z + c[3];
+    std::array<Sym, N> lnPhi;
+    CubicEOS::computeLogFugacityCoefficients(fs, cache, 0, lnPhi);
+    using Params = Opm::CubicEOSParams<Sym, FS, 0, Sym>;
+    const Sym S = Opm::MixtureEnthalpy<Sym, FS>::phaseSumLnPhiOfCache(fs, cache, 0u);
+
+    // first pass, slots (T, Vm)
+    Opm::Trace::Derivatives first(Opm::Trace::graph(), 2);
+    first.seed(in.T, {Sym(1.0), Sym(0.0)});
+    first.seed(in.Vm, {Sym(0.0), Sym(1.0)});
+    for (int i = 0; i < N; ++i) {
+        first.seed(in.b[i], {bT[i], Sym(0.0)});
+        for (int j = i; j < N; ++j) {
+            first.seed(in.a[i][j], {aT[i][j], Sym(0.0)});
+        }
+    }
+    first.seed(in.A, first.of(mixA));
+    first.seed(in.B, first.of(mixB));
+    std::vector<Sym> targets = {S, F};
+    for (int i = 0; i < N; ++i) {
+        // the fluid system multiplies the coefficient by the volume translation factor of CubicEOSParams
+        targets.push_back(lnPhi[i] + log(Params::translationFactor(FS::shift[i], in.b[i])));
+    }
+    const auto d1 = first.of(targets);
+    const Sym rootT = d1[1][0] * (Sym(-1.0) / d1[1][1]);
+    const auto byT = [&](const std::vector<Sym>& d) { return d[0] + d[1] * rootT; };
+    const Sym dSdT = byT(d1[0]);
+
+    // second pass, slots (x_0 .. x_N-1, p, T, Vm)
+    constexpr int pSlot = N, TSlot = N + 1, VSlot = N + 2, numSlots = N + 3;
+    Opm::Trace::Derivatives second(Opm::Trace::graph(), numSlots);
+    const auto unit = [](int k) { std::vector<Sym> d(numSlots, Sym(0.0)); d[k] = Sym(1.0); return d; };
+    for (int j = 0; j < N; ++j) {
+        second.seed(in.x[j], unit(j));
+    }
+    second.seed(in.p, unit(pSlot));
+    second.seed(in.T, unit(TSlot));
+    second.seed(in.Vm, unit(VSlot));
+    const Sym perPressure = Sym(1.0) / in.p;
+    const auto pure2 = [&](const Sym& X, const Sym& XT) {
+        std::vector<Sym> d(numSlots, Sym(0.0));
+        d[pSlot] = X * perPressure;
+        d[TSlot] = XT;
+        return d;
+    };
+    for (int i = 0; i < N; ++i) {
+        second.seed(in.b[i], pure2(in.b[i], bT[i]));
+        second.seed(bT[i], pure2(bT[i], bTT[i]));
+        for (int j = i; j < N; ++j) {
+            second.seed(in.a[i][j], pure2(in.a[i][j], aT[i][j]));
+            second.seed(aT[i][j], pure2(aT[i][j], aTT[i][j]));
+        }
+    }
+    second.seed(in.A, second.of(mixA));
+    second.seed(in.B, second.of(mixB));
+    const auto d2 = second.of(std::vector<Sym>{dSdT, F});
+    const Sym perF = Sym(-1.0) / d2[1][VSlot];
+
+    std::vector<std::pair<std::string, Sym>> outputs;
+    for (int i = 0; i < N; ++i) {
+        outputs.emplace_back("lnPhi[" + std::to_string(i) + "]", lnPhi[i]);
+    }
+    for (int i = 0; i < N; ++i) {
+        outputs.emplace_back("dLnPhiDT[" + std::to_string(i) + "]", byT(d1[2 + i]));
+    }
+    outputs.emplace_back("dSdT[0]", dSdT);
+    for (int k = 0; k < VSlot; ++k) {
+        const Sym root = (k == TSlot) ? rootT : d2[1][k] * perF;
+        outputs.emplace_back("dSdT[" + std::to_string(1 + k) + "]", d2[0][k] + d2[0][VSlot] * root);
+    }
+    std::vector<char> isValue(outputs.size(), 0);
+    std::fill(isValue.begin(), isValue.begin() + N, 1);
+    if (optimize) {
+        Opm::Trace::optimizeDerivatives(tracing.graph(), outputs, isValue);
+    }
+    Opm::Trace::EmitStats stats;
+    const std::string body = Opm::Trace::emit(tracing.graph(), outputs, "    ", "return false;", &stats);
+    report << "temperatureDerivatives N=" << N << ": " << stats.operations << " operations, "
+           << stats.statements << " temporaries, " << stats.conditions << " conditions\n";
+    return temperatureSignature(N) + body + "    return true;\n}\n";
+}
+
 template <int N>
 struct CheckFluidSystem
 {
@@ -617,6 +773,7 @@ void generate(std::ostream& out, std::ostream& report)
     out << traceLnPhiValues<N, false, true>(EOSType::PR, report);
     out << traceLnPhiValues<N, true, true>(EOSType::PR, report);
     out << tracePropertiesValues<N>(EOSType::PR, report);
+    out << traceTemperatureDerivatives<N>(EOSType::PR, report);
 }
 
 static const char* header = R"(// -*- mode: C++; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*-
@@ -651,7 +808,8 @@ static const char* header = R"(// -*- mode: C++; tab-width: 4; indent-tabs-mode:
  * The code is OPM's own C++ (CubicEOSParams::updateMix(),
  * CubicEOS::cubicCoefficients(), CubicEOS::computeLogFugacityCoefficients(),
  * the volume translation, the density and viscosity of
- * GenericOilGasWaterFluidSystem with ViscosityModels::LBCWithMolarDensity())
+ * GenericOilGasWaterFluidSystem with ViscosityModels::LBCWithMolarDensity(),
+ * the closed form of sum_i x_i ln phi_i of MixtureEnthalpy)
  * run once on a symbolic number and differentiated by bin/genEosKernels
  * (the root of the cubic by the implicit function theorem). A function
  * returns false where the C++ takes another path than the traced one.
@@ -672,6 +830,16 @@ static const char* header = R"(// -*- mode: C++; tab-width: 4; indent-tabs-mode:
  * molar volume, the compressibility factor, the density and the viscosity,
  * slope[q * (N + 1) + j] their derivatives in x_j and slope[q * (N + 1) + N]
  * in p.
+ *
+ * temperatureDerivatives<N>(): the same inputs as lnPhi with the first and
+ * second temperature derivatives of A_ij (aT, aTT) and B_i (bT, bTT) as
+ * CubicEOSParams computes them. lnPhi receives ln phi_i as lnPhi() does,
+ * dLnPhiDT[i] d ln phi_i / dT of the translated coefficient, dSdT[0] dS/dT of
+ * S = sum_i x_i ln phi_i in the closed form of MixtureEnthalpy (the residual
+ * enthalpy is -R T^2 dS/dT), dSdT[1 + j] its derivative in x_j, dSdT[1 + N]
+ * in p and dSdT[2 + N] in T, at a constant pressure and composition where not
+ * the variable; the derivatives of dS/dT come from differentiating the traced
+ * dS/dT once more, the root's included.
  *
  * \attention THIS FILE GETS AUTOMATICALLY GENERATED BY genEosKernels FROM
  *            OPM'S OWN C++. DO NOT EDIT IT MANUALLY!
@@ -695,6 +863,12 @@ bool phaseProperties(const double* x, const double* a, const double* b, const do
                      const double* M, const double* Tc, const double* pc, const double* vc,
                      const double* mys, const double* lbc, double A, double B, double m1, double m2,
                      double Vm, double p, double T, double* value, double* slope);
+
+template <int numComponents>
+bool temperatureDerivatives(const double* x, const double* a, const double* aT, const double* aTT,
+                            const double* b, const double* bT, const double* bTT, const double* s,
+                            double A, double B, double m1, double m2, double Vm, double p, double T,
+                            double* lnPhi, double* dLnPhiDT, double* dSdT);
 )";
 
 int main(int argc, char** argv)

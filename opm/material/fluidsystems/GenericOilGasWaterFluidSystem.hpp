@@ -716,6 +716,110 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             }
         }
 
+        //! The temperature derivatives of a phase that phaseTemperatureDerivatives() gives.
+        struct PhaseTemperatureDerivatives
+        {
+            //! d ln(phi_i)/dT of the coefficients fugacityCoefficient() gives
+            std::array<Scalar, numComponents> lnPhi{};
+            //! dS/dT of S = sum_i x_i ln(phi_i) in the closed form of
+            //! MixtureEnthalpy::phaseSumLnPhi(): the residual molar enthalpy
+            //! of the phase is -R T^2 dS/dT
+            Scalar sumLnPhi = 0.0;
+            //! the derivatives of dS/dT: [j] in the mole fraction x_j,
+            //! [numComponents] in the pressure, [numComponents + 1] in the
+            //! temperature
+            std::array<Scalar, numComponents + 2> sumLnPhiSlopes{};
+        };
+
+        /*!
+         * \brief The temperature derivatives of an oil or gas phase at a
+         *        constant pressure and composition, on values: those of its
+         *        fugacity coefficients and of the residual enthalpy
+         *        -R T^2 dS/dT of MixtureEnthalpy, with the derivatives of
+         *        dS/dT in the mole fractions, the pressure and the
+         *        temperature (the phase's heat capacity and the partials of
+         *        an isenthalpic flash), from the phase as \p paramCache holds
+         *        it after updatePhase() on values.
+         *
+         * They are computed by the code bin/genEosKernels generates from the
+         * C++ (EosKernels.hpp), with the first and second temperature
+         * derivatives of the pure-component parameters from
+         * CubicEOSParams::pureParameters() on a nested evaluation.
+         *
+         * \return false where the generated code does not apply, as for
+         *         fugacityCoefficientsAndDerivatives(); the caller then
+         *         evaluates them otherwise.
+         */
+        template <class FluidState>
+        static bool phaseTemperatureDerivatives(const FluidState& fluidState,
+                                                const ParameterCache<Scalar>& paramCache,
+                                                unsigned phaseIdx,
+                                                PhaseTemperatureDerivatives& derivatives)
+        {
+            if constexpr (!EosKernels::available<numComponents> || !std::is_same_v<Scalar, double>) {
+                return false;
+            }
+            else {
+                assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
+                       || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
+                constexpr int n = numComponents;
+                const unsigned eosRegionIdx = paramCache.eosRegionIndex();
+                const Scalar T = scalarValue(fluidState.temperature(phaseIdx));
+                const Scalar p = scalarValue(fluidState.pressure(phaseIdx));
+                const Scalar Vm = paramCache.molarVolume(phaseIdx);
+                if (!(Vm > CubicEOS::minMolarVolume)
+                    || !(p * Vm / (Constants<Scalar>::R * T) > paramCache.B(phaseIdx))) {
+                    return false;
+                }
+                // the pure-component parameters with their first and second
+                // derivatives in the temperature
+                using Eval1 = DenseAd::Evaluation<Scalar, 1>;
+                using Eval2 = DenseAd::Evaluation<Eval1, 1>;
+                Eval2 temperature(Eval1::createVariable(T, 0));
+                temperature.setDerivative(0, Eval1(1.0));
+                std::array<Eval2, n> Ai, Bi, translation;
+                std::array<std::array<Eval2, n>, n> aCache;
+                CubicEOSParams<Scalar, GenericOilGasWaterFluidSystem, oilPhaseIdx>::pureParameters(
+                    temperature, Eval2(p), eosType(eosRegionIdx), eosRegionIdx, Ai, Bi, aCache, translation);
+
+                std::array<Scalar, n> x, b, bT, bTT, s, lnPhi;
+                std::array<Scalar, n * n> a, aT, aTT;
+                for (unsigned i = 0; i < n; ++i) {
+                    x[i] = scalarValue(fluidState.moleFraction(phaseIdx, i));
+                    b[i] = paramCache.Bi(phaseIdx, i);
+                    bT[i] = Bi[i].value().derivative(0);
+                    bTT[i] = Bi[i].derivative(0).derivative(0);
+                    s[i] = volumeShift(i, eosRegionIdx);
+                    for (unsigned j = 0; j < n; ++j) {
+                        a[i * n + j] = paramCache.aCache(phaseIdx, i, j);
+                        aT[i * n + j] = aCache[i][j].value().derivative(0);
+                        aTT[i * n + j] = aCache[i][j].derivative(0).derivative(0);
+                    }
+                }
+                std::array<Scalar, n + 3> dSdT;
+                const bool traced = EosKernels::temperatureDerivatives<n>(
+                    x.data(), a.data(), aT.data(), aTT.data(), b.data(), bT.data(), bTT.data(), s.data(),
+                    paramCache.A(phaseIdx), paramCache.B(phaseIdx), paramCache.m1(phaseIdx),
+                    paramCache.m2(phaseIdx), Vm, p, T, lnPhi.data(), derivatives.lnPhi.data(), dSdT.data());
+                if (!traced) {
+                    return false;
+                }
+                for (unsigned i = 0; i < n; ++i) {
+                    // a coefficient at its limits is clamped by CubicEOS
+                    const Scalar coefficient = std::exp(lnPhi[i]);
+                    if (!(coefficient >= CubicEOS::minFugacityCoefficient
+                          && coefficient <= CubicEOS::maxFugacityCoefficient)) {
+                        return false;
+                    }
+                }
+                derivatives.sumLnPhi = dSdT[0];
+                for (unsigned k = 0; k < n + 2; ++k) {
+                    derivatives.sumLnPhiSlopes[k] = dSdT[1 + k];
+                }
+                return true;
+            }
+        }
+
         /*!
          * \copydoc BaseFluidSystem::fugacityCoefficient
          *
