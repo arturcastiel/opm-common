@@ -35,6 +35,13 @@ enum class PTFlashTableMode {
     Exact,       //!< all-two-phase cells give the start of the split
     Skip,        //!< Exact, and all-single-phase cells answer single-phase
     Approximate, //!< cells with one phase state give the answer
+    //! Exact: all-two-phase and boundary cells start the split, kept only
+    //! where it proves the feed unstable; elsewhere the stability test
+    //! starts its trials where they ended at the vertices
+    Seed,
+    //! Seed, and a cell whose vertices are all single-phase with one label
+    //! and clear of instability by the margins answers single-phase
+    Margin,
 };
 
 /*!
@@ -47,7 +54,7 @@ enum class PTFlashTableMode {
  *
  * | variable | values | default | what it does |
  * |---|---|---|---|
- * | OPM_FLASH_OBL | off, exact, skip, approx | off | the table of PTFlashTable, see PTFlashTableMode |
+ * | OPM_FLASH_OBL | off, exact, skip, approx, seed, margin | off | the table of PTFlashTable, see PTFlashTableMode |
  * | OPM_FLASH_OBL_N | intervals per axis | 32 | the table's resolution |
  * | OPM_FLASH_OBL_NEGATIVE | 0, 1 | 1 | boundary cells from negative-flash vertices |
  * | OPM_FLASH_OBL_MARGIN | ln K error | 0.05 | margin of a single-phase verdict in a boundary cell |
@@ -55,10 +62,18 @@ enum class PTFlashTableMode {
  * | OPM_FLASH_OBL_ACCEPT | tolerance | 0 | approx: largest |ln(f_L/f_V)| of an interpolated split |
  * | OPM_FLASH_OBL_INTERP | multilinear, simplex | by size | interpolation; simplex from four components |
  * | OPM_FLASH_OBL_GIVEUP | queries | 64 | a box none of whose first queries the table answered is not asked again; 0: never |
+ * | OPM_FLASH_OBL_TPD | tangent-plane distance | 0.01 | margin: smallest distance of a vertex's trial stationary point |
+ * | OPM_FLASH_OBL_SPREAD | factor | 1 | margin: that distance at least this times its spread over the box |
+ * | OPM_FLASH_OBL_CRITICAL | critical distance | 0.1 | margin: smallest critical distance where the trials collapsed |
+ * | OPM_FLASH_OBL_SHARED | 0, 1 | 1 | one table for all threads; 0: one per thread |
+ * | OPM_FLASH_OBL_START_ALL | 0, 1 | 1 | seed: start a trial only where it reached a stationary point at every vertex |
+ * | OPM_FLASH_OBL_SHADOW | epsilon | 0 | margin by the shadow-region rule instead, see shadowEpsilon; 0: off |
+ * | OPM_FLASH_OBL_START_NEWTON | evaluation | 1 | seed: second-order steps of a started trial from this evaluation on |
  * | OPM_FLASH_APPROX_STATS | 0, 1 | 0 | what the table did, on stderr at exit |
  *
- * The table is kept per thread for the life of the thread, so a simulator
- * fills it once per run and thread.
+ * The table is kept for the life of the process and shared by its threads
+ * (one per thread with OPM_FLASH_OBL_SHARED=0), so a simulator fills it once
+ * per run.
  */
 struct PTFlashApproximations
 {
@@ -90,6 +105,37 @@ struct PTFlashApproximations
     //! A box none of whose first giveUpQueries queries the table answered
     //! without the flash is not asked again; zero: every box is asked.
     int giveUpQueries = 64;
+    //! Margin mode: a vertex whose trial phase ended at a stationary point
+    //! away from the feed is clear of instability when the tangent-plane
+    //! distance there, -ln S, is at least tpdMargin and at least
+    //! spreadFactor times the spread of that distance over the vertices of
+    //! the box, so that it stays positive inside the box where it varies
+    //! up to about linearly.
+    double tpdMargin = 0.01;
+    double spreadFactor = 1.0;
+    //! Margin mode: where a trial collapsed onto the feed at every vertex,
+    //! Michelsen's critical distance of every vertex is at least this (one
+    //! for an ideal mixture, zero at a critical point or on the spinodal).
+    double criticalMargin = 0.1;
+    //! One table shared by the threads of the process; otherwise one per
+    //! thread.
+    bool shared = true;
+    //! Seed and Margin: a trial starts from the table only where it reached
+    //! a stationary point at every vertex of the box (where it did at some
+    //! only, the point may vanish inside the box, and a start there falls
+    //! onto the feed); otherwise wherever it did at one.
+    bool startOnlyWhereAll = true;
+    //! Seed and Margin: the evaluation of a started trial from which on it
+    //! takes second-order steps.
+    int startNewton = 1;
+    //! Margin mode by the shadow-region rule (Rasmussen et al. 2006, as
+    //! US 7,548,840 states it) instead of the margins above, where positive:
+    //! a state is answered single-phase only in a box whose trials collapsed
+    //! at every vertex, and only where its relative change from one of them
+    //! in p, T and every z_i is below shadowEpsilon times that vertex's
+    //! critical distance (the smallest eigenvalue of B); boxes with a
+    //! stationary point at a vertex start the test from it.
+    double shadowEpsilon = 0.0;
     //! Report what the table did on stderr.
     bool printStatistics = false;
 
@@ -116,6 +162,12 @@ struct PTFlashApproximations
         else if (table == "approx") {
             settings.table = PTFlashTableMode::Approximate;
         }
+        else if (table == "seed") {
+            settings.table = PTFlashTableMode::Seed;
+        }
+        else if (table == "margin") {
+            settings.table = PTFlashTableMode::Margin;
+        }
         if (const std::string n = read("OPM_FLASH_OBL_N"); !n.empty()) {
             settings.intervals = std::max(1, std::atoi(n.c_str()));
         }
@@ -138,6 +190,27 @@ struct PTFlashApproximations
         settings.warmStartFromTable = read("OPM_FLASH_OBL_WARM") == "1";
         if (const std::string giveUp = read("OPM_FLASH_OBL_GIVEUP"); !giveUp.empty()) {
             settings.giveUpQueries = std::max(0, std::atoi(giveUp.c_str()));
+        }
+        if (const std::string tpd = read("OPM_FLASH_OBL_TPD"); !tpd.empty()) {
+            settings.tpdMargin = std::atof(tpd.c_str());
+        }
+        if (const std::string spread = read("OPM_FLASH_OBL_SPREAD"); !spread.empty()) {
+            settings.spreadFactor = std::atof(spread.c_str());
+        }
+        if (const std::string critical = read("OPM_FLASH_OBL_CRITICAL"); !critical.empty()) {
+            settings.criticalMargin = std::atof(critical.c_str());
+        }
+        if (const std::string shared = read("OPM_FLASH_OBL_SHARED"); !shared.empty()) {
+            settings.shared = shared != "0";
+        }
+        if (const std::string all = read("OPM_FLASH_OBL_START_ALL"); !all.empty()) {
+            settings.startOnlyWhereAll = all != "0";
+        }
+        if (const std::string shadow = read("OPM_FLASH_OBL_SHADOW"); !shadow.empty()) {
+            settings.shadowEpsilon = std::atof(shadow.c_str());
+        }
+        if (const std::string newton = read("OPM_FLASH_OBL_START_NEWTON"); !newton.empty()) {
+            settings.startNewton = std::max(1, std::atoi(newton.c_str()));
         }
         settings.printStatistics = read("OPM_FLASH_APPROX_STATS") == "1";
         return settings;

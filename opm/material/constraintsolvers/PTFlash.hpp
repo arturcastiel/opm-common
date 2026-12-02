@@ -116,6 +116,9 @@ class PTFlash
     // see stabilityNewtonStep_().
     static constexpr int stabilityNewtonStart = 3;
     static constexpr Scalar maxStabilityNewtonStep = 1.0;
+    // A trial started where a nearby trial ended (a table vertex) starts
+    // next to its stationary point, where second-order steps converge at once.
+    static constexpr int startedStabilityNewtonStart = 1;
     // Substitution steps a cold start takes on the split before the
     // stability test, see flashFirst_(): without a phase below the tangent
     // plane of the feed, and in all.
@@ -300,6 +303,21 @@ public:
         return is_single_phase;
     }
 
+    /*!
+     * \brief A vertex of the table of PTFlashTable.hpp at (p, T, z), as the
+     *        Seed and Margin modes flash it: the stability test from Wilson's
+     *        ratios, with how its trials ended and the critical distance of a
+     *        stable feed, or the split of an unstable one. For tables over
+     *        other axes.
+     */
+    template <class Composition>
+    static typename PTFlashTable<Scalar, FluidSystem>::Vertex
+    tableVertex(Scalar p, Scalar T, const Composition& z, const Scalar flash_tolerance,
+                const unsigned eosRegionIdx)
+    {
+        return testedVertexFlash_(p, T, z, flash_tolerance, eosRegionIdx);
+    }
+
 protected:
     //! The parameter cache of the scalar stages of a flash.
     template <class FlashFluidState>
@@ -455,6 +473,9 @@ protected:
                                           const unsigned eosRegionIdx,
                                           const int verbosity)
     {
+        // Where the stability test starts its trials, from the table.
+        typename FlashTable::Starts table_starts;
+        bool table_started = false;
         if constexpr (std::is_same_v<typename FluidState::ValueType, Scalar>) {
             // The phase map (optional, approximate), for a state without a
             // split from an earlier flash, unless asked. Plain Newton has no
@@ -467,9 +488,15 @@ protected:
                 && (approximations.warmStartFromTable
                     || !(fluid_state.L() > 0. && fluid_state.L() < 1.))) {
                 if (auto result = flashFromTable_(fluid_state, twoPhaseMethod, flash_tolerance,
-                                                  eosRegionIdx, verbosity)) {
+                                                  eosRegionIdx, verbosity, table_starts)) {
                     return *result;
                 }
+                table_started = table_starts.trial[0] || table_starts.trial[1];
+            }
+            if (!table_started && FlashTable::externalStarts() != nullptr
+                && !FlashTable::get().building()) {
+                table_starts = *FlashTable::externalStarts();
+                table_started = table_starts.trial[0] || table_starts.trial[1];
             }
         }
         std::optional<NewtonJacobian> newton_jacobian;
@@ -509,7 +536,7 @@ protected:
             }
             phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                 verbosity, &stage_cache,
-                                feed_on_roots);
+                                feed_on_roots, table_started ? &table_starts : nullptr);
         }
         if (verbosity >= 1) {
             OpmLog::debug(fmt::format("Inputs after stability test are K = [{}], L = [{}], z = [{}], P = {}, and T = {}",
@@ -708,12 +735,18 @@ protected:
                                                             PTFlashMethod twoPhaseMethod,
                                                             const Scalar flash_tolerance,
                                                             const unsigned eosRegionIdx,
-                                                            const int verbosity)
+                                                            const int verbosity,
+                                                            typename FlashTable::Starts& starts)
     {
         using ScalarVector = Dune::FieldVector<Scalar, numComponents>;
         using TablePhase = typename FlashTable::Phase;
         const auto& settings = PTFlashApproximations::get();
         const bool exact = settings.table == PTFlashTableMode::Exact;
+        // Seed and Margin: splits only where they prove the feed unstable,
+        // stability tests started from the table elsewhere.
+        const bool seed = settings.table == PTFlashTableMode::Seed
+            || settings.table == PTFlashTableMode::Margin;
+        const bool margin = settings.table == PTFlashTableMode::Margin;
         // Only the approximate mode answers from the interpolated split.
         const bool interpolated = settings.table == PTFlashTableMode::Approximate;
         auto& table = FlashTable::get();
@@ -729,7 +762,8 @@ protected:
             return std::nullopt;
         }
         const auto vertex_flash = [&](Scalar p, Scalar T, const auto& z) {
-            return vertexFlash_(p, T, z, flash_tolerance, eosRegionIdx);
+            return seed ? testedVertexFlash_(p, T, z, flash_tolerance, eosRegionIdx)
+                        : vertexFlash_(p, T, z, flash_tolerance, eosRegionIdx);
         };
         const auto negative_flash = [&](Scalar p, Scalar T, const auto& z, const auto& seed_ln_K,
                                         Scalar& L, auto& vertex_ln_K) {
@@ -740,9 +774,24 @@ protected:
             return phase == TablePhase::TwoPhase || !exact;
         };
         std::array<Scalar, numComponents> ln_K{};
-        const TablePhase phase
-            = table.evaluate(location, vertex_flash, negative_flash, useful, ln_K);
+        const TablePhase phase = table.evaluate(location, vertex_flash, negative_flash, useful,
+                                                ln_K, seed ? &starts : nullptr);
         using Outcome = typename FlashTable::Outcome;
+        if (seed) {
+            table.remember(phase, starts);
+        }
+        // The flash without the table, its stability test started from the
+        // table where there is a start (Seed and Margin).
+        const auto to_flash = [&](Outcome outcome) -> std::optional<ScalarFlashResult> {
+            if (seed && (starts.trial[0] || starts.trial[1])) {
+                table.note(Outcome::Seeded);
+            }
+            else {
+                starts = typename FlashTable::Starts{};
+                table.note(outcome);
+            }
+            return std::nullopt;
+        };
         // A two-phase answer hands its ratios on, as flashScalar_() does.
         const auto two_phase = [&fluid_state](const Scalar L_scalar,
                                               std::optional<NewtonJacobian> jacobian) {
@@ -792,8 +841,7 @@ protected:
                 L_scalar = RachfordRice::solve(K_scalar, z_scalar, verbosity);
             }
             catch (const NumericalProblem&) {
-                table.note(Outcome::Flash);
-                return std::nullopt;
+                return to_flash(Outcome::Flash);
             }
             if (interpolated && L_scalar > 0. && L_scalar < 1.) {
                 // Mass balance holds exactly, equal fugacities to the
@@ -806,17 +854,31 @@ protected:
                 }
                 fluid_state = input_state;
             }
-            if (auto result = converge_split(K_scalar, L_scalar, /*prove_unstable=*/false)) {
-                table.note(Outcome::TwoPhaseStart);
-                return result;
+            if (!seed || (L_scalar > 0. && L_scalar < 1.)) {
+                if (auto result = converge_split(K_scalar, L_scalar, /*prove_unstable=*/seed)) {
+                    table.note(Outcome::TwoPhaseStart);
+                    return result;
+                }
             }
             OPM_FLASH_COUNT(splitRetries);
-            table.note(Outcome::TwoPhaseRetry);
             fluid_state = input_state;
+            return to_flash(Outcome::TwoPhaseRetry);
         }
-        else if (!exact && (phase == TablePhase::Liquid || phase == TablePhase::Vapour)) {
+        else if ((phase == TablePhase::Liquid || phase == TablePhase::Vapour)
+                 && (settings.table == PTFlashTableMode::Skip || interpolated)) {
             OPM_FLASH_COUNT(cacheHits);
             table.note(Outcome::SinglePhase);
+            return singlePhaseFromTable_(fluid_state, z_scalar, phase == TablePhase::Liquid);
+        }
+        else if (margin && starts.clearlyStable
+                 && (phase == TablePhase::Liquid || phase == TablePhase::Vapour)
+                 && (li_single_phase_label_(fluid_state, z_scalar, eosRegionIdx, 0) == 1.0)
+                        == (phase == TablePhase::Liquid)) {
+            // Every vertex was found stable by a stability test whose trials
+            // ended clear of instability, under the label Li's rule gives
+            // here too.
+            OPM_FLASH_COUNT(cacheHits);
+            table.note(Outcome::MarginSingle);
             return singlePhaseFromTable_(fluid_state, z_scalar, phase == TablePhase::Liquid);
         }
         else if (phase == TablePhase::Boundary) {
@@ -830,8 +892,7 @@ protected:
                 L_scalar = RachfordRice::solve(K_scalar, z_scalar, verbosity);
             }
             catch (const NumericalProblem&) {
-                table.note(Outcome::Flash);
-                return std::nullopt;
+                return to_flash(Outcome::Flash);
             }
             if (L_scalar > 0. && L_scalar < 1.) {
                 OPM_FLASH_COUNT(cacheHits);
@@ -841,9 +902,11 @@ protected:
                     return result;
                 }
                 OPM_FLASH_COUNT(splitRetries);
-                table.note(Outcome::BoundaryRetry);
                 fluid_state = input_state;
-                return std::nullopt;
+                return to_flash(Outcome::BoundaryRetry);
+            }
+            if (seed) {
+                return to_flash(Outcome::BoundaryBand);
             }
             // The change of L when every ln K is off by the margin: the
             // interpolation error the single-phase verdict has to survive.
@@ -866,8 +929,7 @@ protected:
             table.note(Outcome::BoundaryBand);
             return std::nullopt;
         }
-        table.note(Outcome::Flash);
-        return std::nullopt;
+        return to_flash(Outcome::Flash);
     }
 
     /*!
@@ -1110,6 +1172,197 @@ protected:
         return vertex;
     }
 
+
+    /*!
+     * \brief A table vertex that keeps its stability trials (Seed and Margin
+     *        modes).
+     *
+     * The stability test from Wilson's ratios at (p, T, z), as the flash
+     * runs it for a cold start from them. A vertex it finds stable is
+     * single-phase with Li's label, as the flash gives it, and keeps how the
+     * trials ended and its critical distance; any other is the vertex of
+     * vertexFlash_().
+     */
+    template <class Composition>
+    static typename FlashTable::Vertex testedVertexFlash_(Scalar p, Scalar T, const Composition& z,
+                                                          const Scalar flash_tolerance,
+                                                          const unsigned eosRegionIdx)
+    {
+        using TablePhase = typename FlashTable::Phase;
+        using ScalarVector = Dune::FieldVector<Scalar, numComponents>;
+        CompositionalFluidState<Scalar, FluidSystem> state;
+        state.setPressure(oilPhaseIdx, p);
+        state.setPressure(gasPhaseIdx, p);
+        state.setTemperature(T);
+        ScalarVector z_scalar;
+        ScalarVector K_scalar;
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            state.setMoleFraction(compIdx, z[compIdx]);
+            z_scalar[compIdx] = z[compIdx];
+        }
+        for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+            K_scalar[compIdx] = state.wilsonK_(compIdx, eosRegionIdx);
+        }
+        try {
+            bool stable = false;
+            typename FlashTable::Trials trials;
+            phaseStabilityTest_(stable, K_scalar, state, z_scalar, eosRegionIdx, 0, nullptr,
+                                nullptr, nullptr, &trials);
+            if (stable) {
+                typename FlashTable::Vertex vertex;
+                vertex.L = li_single_phase_label_(state, z_scalar, eosRegionIdx, 0);
+                vertex.phase = vertex.L >= 0.5 ? TablePhase::Liquid : TablePhase::Vapour;
+                vertex.tested = true;
+                vertex.trials = trials;
+                vertex.criticalDistance = criticalDistance_(p, T, z_scalar, eosRegionIdx);
+                return vertex;
+            }
+        }
+        catch (const std::runtime_error&) {
+        }
+        catch (const Dune::FMatrixError&) {
+        }
+        return vertexFlash_(p, T, z, flash_tolerance, eosRegionIdx);
+    }
+
+    /*!
+     * \brief Michelsen's critical-point distance of a feed,
+     *
+     * \f[ b = \lambda_{\min}(\mathbf B), \qquad
+     *     B_{ij} = \delta_{ij} + \sqrt{z_i z_j}\,
+     *              \frac{\partial \ln\varphi_i}{\partial n_j}, \f]
+     *
+     * the curvature of the Gibbs energy of the feed in the scaled mole
+     * numbers \f$2\sqrt{n_i}\f$ on its stable root, the root with the lower
+     * Gibbs energy (Michelsen 1982). It is one for an ideal mixture and
+     * vanishes at a critical point or on the spinodal; by Gibbs-Duhem the
+     * Rayleigh quotient of \f$\mathbf B\f$ at \f$\sqrt{\mathbf z}\f$ is one,
+     * so it is never above one. Zero where it cannot be evaluated.
+     */
+    template <class ComponentVector>
+    static Scalar criticalDistance_(const Scalar p, const Scalar T, const ComponentVector& z,
+                                    const unsigned eosRegionIdx)
+    {
+        try {
+            int phase_idx = oilPhaseIdx;
+            {
+                CompositionalFluidState<Scalar, FluidSystem> state;
+                state.setPressure(oilPhaseIdx, p);
+                state.setPressure(gasPhaseIdx, p);
+                state.setTemperature(T);
+                typename FluidSystem::template ParameterCache<Scalar> param_cache(eosRegionIdx);
+                std::array<Scalar, 2> gibbs{0., 0.};
+                for (const int phaseIdx : {static_cast<int>(oilPhaseIdx), static_cast<int>(gasPhaseIdx)}) {
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        state.setMoleFraction(phaseIdx, compIdx, z[compIdx]);
+                    }
+                    param_cache.updatePhase(state, phaseIdx);
+                    Scalar& g = gibbs[phaseIdx == static_cast<int>(oilPhaseIdx) ? 0 : 1];
+                    for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                        if (z[compIdx] > 0.) {
+                            g += z[compIdx] * std::log(FluidSystem::fugacityCoefficient(
+                                     state, param_cache, phaseIdx, compIdx));
+                        }
+                    }
+                }
+                if (gibbs[1] < gibbs[0]) {
+                    phase_idx = gasPhaseIdx;
+                }
+            }
+            using DistanceEval = DenseAd::Evaluation<Scalar, numComponents>;
+            using ParamCache = typename FluidSystem::template ParameterCache<DistanceEval>;
+            CompositionalFluidState<DistanceEval, FluidSystem> state;
+            state.setPressure(oilPhaseIdx, p);
+            state.setPressure(gasPhaseIdx, p);
+            state.setTemperature(T);
+            // The mole numbers n = z carry the derivatives; the phase holds n / sum(n).
+            std::array<DistanceEval, numComponents> moles;
+            DistanceEval total_moles = 0.;
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                moles[compIdx] = DistanceEval::createVariable(z[compIdx], compIdx);
+                total_moles += moles[compIdx];
+            }
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                state.setMoleFraction(phase_idx, compIdx, moles[compIdx] / total_moles);
+            }
+            ParamCache param_cache(eosRegionIdx);
+            param_cache.updatePhase(state, phase_idx);
+            Dune::FieldMatrix<Scalar, numComponents, numComponents> curvature(0.);
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                const DistanceEval ln_phi
+                    = log(FluidSystem::fugacityCoefficient(state, param_cache, phase_idx, compIdx));
+                for (int otherIdx = 0; otherIdx < numComponents; ++otherIdx) {
+                    curvature[compIdx][otherIdx]
+                        = std::sqrt(z[compIdx] * z[otherIdx]) * ln_phi.derivative(otherIdx);
+                }
+            }
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                for (int otherIdx = 0; otherIdx < compIdx; ++otherIdx) {
+                    const Scalar mean
+                        = 0.5 * (curvature[compIdx][otherIdx] + curvature[otherIdx][compIdx]);
+                    curvature[compIdx][otherIdx] = mean;
+                    curvature[otherIdx][compIdx] = mean;
+                }
+                curvature[compIdx][compIdx] += 1.;
+            }
+            const Scalar distance = smallestEigenvalue_(curvature);
+            return std::isfinite(distance) ? distance : 0.;
+        }
+        catch (const std::runtime_error&) {
+        }
+        return 0.;
+    }
+
+    //! The smallest eigenvalue of a small symmetric matrix, by cyclic Jacobi
+    //! rotations.
+    template <class Matrix>
+    static Scalar smallestEigenvalue_(Matrix a)
+    {
+        constexpr int size = Matrix::rows;
+        for (int sweep = 0; sweep < 50; ++sweep) {
+            Scalar off_diagonal = 0.;
+            Scalar diagonal = 0.;
+            for (int row = 0; row < size; ++row) {
+                diagonal += a[row][row] * a[row][row];
+                for (int col = row + 1; col < size; ++col) {
+                    off_diagonal += a[row][col] * a[row][col];
+                }
+            }
+            if (!(off_diagonal > 1e-30 * diagonal)) {
+                break;
+            }
+            for (int row = 0; row < size; ++row) {
+                for (int col = row + 1; col < size; ++col) {
+                    if (a[row][col] == 0.) {
+                        continue;
+                    }
+                    // The rotation that annihilates a[row][col].
+                    const Scalar theta = (a[col][col] - a[row][row]) / (2. * a[row][col]);
+                    const Scalar t = (theta >= 0. ? 1. : -1.)
+                        / (std::abs(theta) + std::sqrt(theta * theta + 1.));
+                    const Scalar c = 1. / std::sqrt(t * t + 1.);
+                    const Scalar s = t * c;
+                    for (int k = 0; k < size; ++k) {
+                        const Scalar a_kr = a[k][row];
+                        const Scalar a_kc = a[k][col];
+                        a[k][row] = c * a_kr - s * a_kc;
+                        a[k][col] = s * a_kr + c * a_kc;
+                    }
+                    for (int k = 0; k < size; ++k) {
+                        const Scalar a_rk = a[row][k];
+                        const Scalar a_ck = a[col][k];
+                        a[row][k] = c * a_rk - s * a_ck;
+                        a[col][k] = s * a_rk + c * a_ck;
+                    }
+                }
+            }
+        }
+        Scalar smallest = a[0][0];
+        for (int row = 1; row < size; ++row) {
+            smallest = std::min(smallest, a[row][row]);
+        }
+        return smallest;
+    }
 
     //! \brief Li's pseudo-critical temperature, the critical temperatures
     //!        weighted by the critical volume each component contributes.
@@ -1658,11 +1911,19 @@ protected:
      * \param verbosity Level of debug logging.
      * \param feed_coefficients If given, the feed on both cubic roots, which
      *        the trials then do not evaluate again.
+     * \param starts If given, a trial with a start there begins from its
+     *        ratios instead of \p K, with second-order steps from its first
+     *        evaluation; one that collapses onto the feed is grown again from
+     *        \p K, so that the trials still decide as from \p K wherever the
+     *        start reaches no other stationary point.
+     * \param[out] ended If given, how the trials ended.
      */
     template <class FlashFluidState, class ComponentVector>
     static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity,
                                     StageCache<FlashFluidState>* stage_cache = nullptr,
-                                    const RootCoefficients* feed_coefficients = nullptr)
+                                    const RootCoefficients* feed_coefficients = nullptr,
+                                    const typename PTFlashTable<Scalar, FluidSystem>::Starts* starts = nullptr,
+                                    typename PTFlashTable<Scalar, FluidSystem>::Trials* ended = nullptr)
     {
         // The trial composition is evaluated on its candidate phase root. The
         // feed composition supplies the reference fugacities on the opposite
@@ -1680,6 +1941,21 @@ protected:
         ComponentVector liquid_trial_k = K;
         // Both trials evaluate the feed; with one real root they share it.
         FeedEvaluation<typename FlashFluidState::ValueType> feed;
+        // A trial with a start from the table begins there.
+        const auto start_trial = [starts](const int trial, ComponentVector& trial_k) {
+            if (starts == nullptr || !starts->trial[trial]) {
+                return false;
+            }
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                trial_k[compIdx] = std::exp(starts->lnK[trial][compIdx]);
+            }
+            OPM_FLASH_COUNT(startedTrials);
+            return true;
+        };
+        const bool vapour_trial_started = start_trial(0, vapour_trial_k);
+        const bool liquid_trial_started = start_trial(1, liquid_trial_k);
+        const int started_newton_start = starts != nullptr
+            ? PTFlashApproximations::get().startNewton : startedStabilityNewtonStart;
 
         // Grow a vapour-like trial from a liquid reference state.
         if (verbosity == 3 || verbosity == 4) {
@@ -1697,7 +1973,16 @@ protected:
                         verbosity,
                         feed_on_root(oilPhaseIdx),
                         stage_cache,
-                        &feed);
+                        &feed,
+                        vapour_trial_started ? started_newton_start : stabilityNewtonStart);
+        if (vapour_trial_started && vapour_trial_is_trivial) {
+            OPM_FLASH_COUNT(regrownTrials);
+            vapour_trial_k = K;
+            checkStability_(fluid_state, vapour_trial_is_trivial, vapour_trial_k,
+                            vapour_trial_composition, vapour_trial_sum, z,
+                            /*is_vapour_trial=*/true, static_cast<int>(oilPhaseIdx), eosRegionIdx,
+                            verbosity, feed_on_root(oilPhaseIdx), stage_cache, &feed);
+        }
         const bool vapour_trial_finds_no_instability
             = (vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial;
 
@@ -1717,9 +2002,27 @@ protected:
                         verbosity,
                         feed_on_root(gasPhaseIdx),
                         stage_cache,
-                        &feed);
+                        &feed,
+                        liquid_trial_started ? started_newton_start : stabilityNewtonStart);
+        if (liquid_trial_started && liquid_trial_is_trivial) {
+            OPM_FLASH_COUNT(regrownTrials);
+            liquid_trial_k = K;
+            checkStability_(fluid_state, liquid_trial_is_trivial, liquid_trial_k,
+                            liquid_trial_composition, liquid_trial_sum, z,
+                            /*is_vapour_trial=*/false, static_cast<int>(gasPhaseIdx), eosRegionIdx,
+                            verbosity, feed_on_root(gasPhaseIdx), stage_cache, &feed);
+        }
         const bool liquid_trial_finds_no_instability
             = (liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial;
+        if (ended != nullptr) {
+            ended->stationary = {!vapour_trial_is_trivial, !liquid_trial_is_trivial};
+            ended->distance = {-std::log(Opm::getValue(vapour_trial_sum)),
+                               -std::log(Opm::getValue(liquid_trial_sum))};
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                ended->lnK[0][compIdx] = std::log(Opm::getValue(vapour_trial_k[compIdx]));
+                ended->lnK[1][compIdx] = std::log(Opm::getValue(liquid_trial_k[compIdx]));
+            }
+        }
 
         // Neither trial phase found a negative tangent-plane distance.
         isStable = liquid_trial_finds_no_instability && vapour_trial_finds_no_instability;
@@ -1949,6 +2252,8 @@ protected:
      * \param verbosity Level of debug logging.
      * \param reference_coefficients If given, the fugacity coefficients of the
      *        feed on that root, which the trial then does not evaluate.
+     * \param newton_start The evaluation from which on second-order steps
+     *        are taken, counting from one.
      */
     template <class FlashFluidState, class ComponentVector>
     static void checkStability_(const FlashFluidState& fluid_state,
@@ -1964,7 +2269,8 @@ protected:
                                 const Dune::FieldVector<Scalar, numComponents>*
                                     reference_coefficients = nullptr,
                                 StageCache<FlashFluidState>* stage_cache = nullptr,
-                                FeedEvaluation<typename FlashFluidState::ValueType>* feed = nullptr)
+                                FeedEvaluation<typename FlashFluidState::ValueType>* feed = nullptr,
+                                const int newton_start = stabilityNewtonStart)
     {
         using FlashEval = typename FlashFluidState::ValueType;
         using CubicEOS = typename Opm::CubicEOS<Scalar, FluidSystem>;
@@ -2114,7 +2420,7 @@ protected:
             // and tm before it, and tm of the step after it. The first plain
             // steps after an extrapolation skip their logarithms, unless a
             // second-order step follows.
-            const bool takes_newton_step = !newton_rejected && iteration + 1 >= stabilityNewtonStart;
+            const bool takes_newton_step = !newton_rejected && iteration + 1 >= newton_start;
             ComponentVector step(0.);
             FieldType tm = 1. - trial_sum;
             if (extrapolated || takes_newton_step

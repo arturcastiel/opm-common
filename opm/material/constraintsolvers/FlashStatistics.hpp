@@ -40,6 +40,8 @@ struct FlashStatistics
     long eosUpdates = 0;          //!< phase updates of the EOS parameter cache
     long phEvaluations = 0;       //!< isothermal flashes of the P-H temperature search
     long cacheHits = 0;           //!< answers or starts taken from a cache
+    long startedTrials = 0;       //!< stability trials started from a table
+    long regrownTrials = 0;       //!< started trials that collapsed, grown again from K
 
     static FlashStatistics& get()
     {
