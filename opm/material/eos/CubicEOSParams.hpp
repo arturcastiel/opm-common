@@ -391,16 +391,29 @@ private:
         // values, exactly one without a shift. With derivatives the
         // exponential stays, so their signed zeros are kept.
         for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
-            const auto shift = FluidSystem::volumeShift(compIdx, eosRegionIdx);
-            if constexpr (std::is_floating_point_v<Eval>) {
-                if (shift == 0) {
-                    translation[compIdx] = 1.0;
-                    continue;
-                }
-            }
-            translation[compIdx] = exp(-shift * Bi[compIdx]);
+            translation[compIdx]
+                = translationFactor(FluidSystem::volumeShift(compIdx, eosRegionIdx), Bi[compIdx]);
         }
     }
+
+public:
+    /*!
+     * \brief The SSHIFT factor \f$\exp(-s_i B_i)\f$ of a component's fugacity
+     *        coefficient from its shift \f$s_i\f$ and \f$B_i\f$; on values,
+     *        exactly one without a shift.
+     */
+    template <class Eval, class Shift>
+    static Eval translationFactor(const Shift& shift, const Eval& Bi)
+    {
+        if constexpr (std::is_floating_point_v<Eval>) {
+            if (shift == 0) {
+                return 1.0;
+            }
+        }
+        return exp(-shift * Bi);
+    }
+
+private:
 
     /*!
      * \brief computePure_() on an evaluation with only the derivatives that
