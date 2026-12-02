@@ -389,7 +389,14 @@ struct PHFlash {
                                           warmStart, twoPhaseMethod, ptTolerance, eosRegionIdx,
                                           verbosity, SplitReuse::tested)
                         : residualAt(temperature);
-                    if (withinTolerance(residual)) {
+                    // The flash has to find the phase state the stage solved
+                    // for: a single-phase solution next to a phase boundary
+                    // can meet the enthalpy tolerance on a split the flash
+                    // finds there, whose own root lies elsewhere.
+                    const Scalar flashedL = getValue(fluidState.L());
+                    const bool confirmed = withinTolerance(residual)
+                        && (flashedL > 0.0 && flashedL < 1.0) == twoPhase;
+                    if (confirmed) {
                         if (verbosity >= 1) {
                             OpmLog::debug(fmt::format("PHFlash: solved from the incoming phase "
                                                       "split at {} K",
