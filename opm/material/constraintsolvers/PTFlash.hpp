@@ -143,6 +143,9 @@ class PTFlash
     static constexpr Scalar skipMarginSafety = 10;
     static constexpr Scalar skipMarginTemperatureWeight = 10;
     static constexpr Scalar minimumSkipMargin = 1e-4;
+    // The skip with MemoryOptions::lambda_skip: relative moves below this
+    // fraction of the critical distance (US 7,548,840: epsilon_A = 0.1).
+    static constexpr Scalar lambdaSkipFraction = 0.1;
     // Substitution steps a cold start takes on the split before the
     // stability test, see flashFirst_(): without a phase below the tangent
     // plane of the feed, and in all.
@@ -220,6 +223,11 @@ public:
         //! trial at a stationary point and the other collapsed, only the
         //! first is grown, see phaseStabilityTest_().
         bool single_sided = false;
+        //! APPROXIMATE, with phase_memory: a cell whose last test had both
+        //! trials collapse is skipped also within the windows of Rasmussen et
+        //! al., relative moves below a tenth of the critical distance, see
+        //! stabilityTestSkipped_().
+        bool lambda_skip = false;
     };
 
     /*!
@@ -624,7 +632,7 @@ protected:
         const bool test_skipped = memory_options != nullptr && memory_options->phase_memory
             && last_memory != nullptr && last_memory->stable && labelled_single_phase
             && stabilityTestSkipped_(*last_memory, critical_distance, fluid_state, z_scalar,
-                                     eosRegionIdx);
+                                     eosRegionIdx, memory_options->lambda_skip);
         is_single_phase = test_skipped;
         // A cold start first tries the split itself; one that lowers the
         // Gibbs energy below the feed's makes the stability test unnecessary.
@@ -991,6 +999,12 @@ protected:
      * not a proof: a skip can miss an instability, which is why it is off by
      * default. Unequal phase pressures are never skipped.
      *
+     * With \p lambda_rule a test whose trials both collapsed is skipped also
+     * within the windows of the shadow-region method as US 7,548,840 states
+     * them: while each relative move \f$|\Delta p| / p\f$, \f$|\Delta T| / T\f$
+     * and \f$|\Delta z_i| / z_i\f$ stays below lambdaSkipFraction times the
+     * critical distance b.
+     *
      * \param[in,out] critical_distance That of the memory; computed if needed.
      */
     template <class FlashFluidState, class ComponentVector>
@@ -998,7 +1012,8 @@ protected:
                                       Scalar& critical_distance,
                                       const FlashFluidState& fluid_state,
                                       const ComponentVector& z,
-                                      const unsigned eosRegionIdx)
+                                      const unsigned eosRegionIdx,
+                                      const bool lambda_rule = false)
     {
         const Scalar pressure = Opm::getValue(fluid_state.pressure(oilPhaseIdx));
         if (pressure != Opm::getValue(fluid_state.pressure(gasPhaseIdx)) || !(memory.pressure > 0.)) {
@@ -1022,6 +1037,23 @@ protected:
         for (int trial = 0; trial < 2; ++trial) {
             if (memory.trials.stationary[trial]) {
                 margin = std::min(margin, -std::log(memory.trials.sum[trial]));
+            }
+        }
+        if (lambda_rule && std::isinf(margin) && margin > 0.) {
+            // Both trials collapsed (the remote region): skipped also while
+            // every relative move stays below lambdaSkipFraction times the
+            // critical distance b of the tested state.
+            const Scalar largest_move = std::max({pressure_move, relative_composition_move,
+                                                  temperature_move / memory.temperature});
+            if (largest_move < lambdaSkipFraction) {
+                if (critical_distance < 0.) {
+                    const Scalar distance = criticalDistance_(memory, eosRegionIdx);
+                    critical_distance
+                        = std::isfinite(distance) ? std::max(distance, Scalar{0.}) : 0.;
+                }
+                if (largest_move < lambdaSkipFraction * critical_distance) {
+                    return true;
+                }
             }
         }
         if (std::isfinite(margin) || std::isnan(margin)) {
