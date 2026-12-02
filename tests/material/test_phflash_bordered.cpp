@@ -26,7 +26,8 @@
  * \file
  *
  * \brief The combined (bordered) Newton stage of the P-H flash: from a cold
- *        start and with the analytic Jacobian.
+ *        start, with the analytic Jacobian, a feed of one component and a
+ *        nearly pure one.
  *
  * Every answer is compared with the bracket search alone at a tight
  * temperature tolerance (1e-9 K) and a tight isothermal flash (1e-11), on
@@ -109,6 +110,7 @@ struct Fluid
     {
         Config cfg = config();
         cfg.newtonStart = false;
+        cfg.pureComponent = false;
         cfg.temperatureTolerance = 1e-9;
         return cfg;
     }
@@ -289,4 +291,79 @@ BOOST_AUTO_TEST_CASE(SameAnswerAsAD)
 
 BOOST_AUTO_TEST_SUITE_END()
 
+BOOST_AUTO_TEST_SUITE(OneComponent)
+
+constexpr std::array<double, 3> pureCO2 = {1.0, 0.0, 0.0};
+
+BOOST_AUTO_TEST_CASE(SaturatedCO2)
+{
+    // Pure CO2 at 60 bar between its saturated liquid and vapour enthalpies:
+    // the answer is the saturation temperature, where the isothermal flash
+    // jumps from the liquid to the vapour, with the vapour fraction of the
+    // lever rule. Without the branch the search over T has no answer.
+    constexpr double p = 60e5;
+    const auto cfg = Ternary::config();
+    for (const double h : {-10000., -8000., -6000.}) {
+        BOOST_TEST_CONTEXT("h = " << h) {
+            auto fs = Ternary::coldState(p, 425., pureCO2);
+            BOOST_REQUIRE(Ternary::PhFlash::solve(fs, h, cfg, PTFlashMethod::SsiNewton,
+                                                  ptTolerance, region));
+            BOOST_REQUIRE(Ternary::twoPhase(fs));
+            const double Ts = Ternary::T(fs);
+            BOOST_CHECK_SMALL(Ternary::enthalpy(fs) - h, 1e-6);
+            const auto below = Ternary::carriedState(p, Ts - 1e-6, pureCO2);
+            const auto above = Ternary::carriedState(p, Ts + 1e-6, pureCO2);
+            BOOST_CHECK_LT(Ternary::enthalpy(below), h);
+            BOOST_CHECK_GT(Ternary::enthalpy(above), h);
+            // the lever rule on the enthalpies at the jump
+            const double hL = Ternary::enthalpy(below);
+            const double hV = Ternary::enthalpy(above);
+            BOOST_CHECK_SMALL(Ternary::L(fs) - (hV - h) / (hV - hL), 1e-5);
+
+            auto off = cfg;
+            off.pureComponent = false;
+            auto without = Ternary::coldState(p, 425., pureCO2);
+            BOOST_CHECK(!Ternary::PhFlash::solve(without, h, off, PTFlashMethod::SsiNewton,
+                                                 ptTolerance, region));
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(SinglePhaseAndSupercriticalCO2)
+{
+    // Outside the two-phase region, and above the critical pressure, the
+    // other stages solve pure CO2 as before.
+    const auto cfg = Ternary::config();
+    for (const auto& [p, Tstar] : std::vector<std::pair<double, double>>{
+             {60e5, 280.}, {60e5, 320.}, {100e5, 300.}, {100e5, 330.}}) {
+        BOOST_TEST_CONTEXT(p << " Pa, " << Tstar << " K") {
+            const double h = Ternary::enthalpy(Ternary::carriedState(p, Tstar, pureCO2));
+            auto fs = Ternary::coldState(p, 425., pureCO2);
+            BOOST_REQUIRE(Ternary::PhFlash::solve(fs, h, cfg, PTFlashMethod::SsiNewton,
+                                                  ptTolerance, region));
+            BOOST_CHECK(!Ternary::twoPhase(fs));
+            BOOST_CHECK_SMALL(Ternary::T(fs) - Tstar, 1e-6);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_CASE(NearlyPureCO2)
+{
+    // CO2 with 1e-6 of methane at 60 bar: the two-phase band is about 1e-4 K
+    // wide, and an enthalpy inside it is solved by the combined stage from
+    // the saturation state of CO2, to a residual far below the acceptance.
+    constexpr double p = 60e5;
+    constexpr std::array<double, 3> z = {1.0 - 1e-6, 1e-6, 0.0};
+    for (const double h : {-10000., -8000., -6000.}) {
+        BOOST_TEST_CONTEXT("h = " << h) {
+            auto fs = Ternary::coldState(p, 425., z);
+            BOOST_REQUIRE(Ternary::PhFlash::solve(fs, h, Ternary::config(),
+                                                  PTFlashMethod::SsiNewton, ptTolerance, region));
+            BOOST_CHECK(Ternary::twoPhase(fs));
+            BOOST_CHECK_SMALL(Ternary::enthalpy(fs) - h, 1e-2);
+        }
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()
 
