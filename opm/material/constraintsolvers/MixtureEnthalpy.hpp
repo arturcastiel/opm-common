@@ -372,9 +372,23 @@ private:
                    ParamCache& paramCache,
                    const unsigned phaseIdx)
     {
-        using Eval = typename FluidState::ValueType;
-
         paramCache.updatePhase(fluidState, phaseIdx);
+        return phaseSumLnPhiOfCache(fluidState, paramCache, phaseIdx);
+    }
+
+public:
+    /*!
+     * \brief sum_i w_i ln(phi_i) of phase phaseIdx in the closed form
+     *        documented at phaseResidualEnthalpy, from a parameter cache
+     *        that holds the phase at the fluid state already (updatePhase()).
+     */
+    template <class FluidState, class ParamCache>
+    static typename FluidState::ValueType
+    phaseSumLnPhiOfCache(const FluidState& fluidState,
+                         const ParamCache& paramCache,
+                         const unsigned phaseIdx)
+    {
+        using Eval = typename FluidState::ValueType;
 
         const Eval& T = fluidState.temperature(phaseIdx);
         const Eval& p = fluidState.pressure(phaseIdx);
@@ -389,6 +403,8 @@ private:
         sumLnPhi -= p * paramCache.phaseVolumeShift(phaseIdx) / (Constants<Scalar>::R * T);
         return sumLnPhi;
     }
+
+private:
 
     /*!
      * \brief AD-typed copy of the composition of phase phaseIdx, stored as
