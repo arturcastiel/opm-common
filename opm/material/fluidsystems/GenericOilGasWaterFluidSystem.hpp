@@ -35,8 +35,7 @@
 #include <opm/material/Constants.hpp>
 #include <opm/material/densead/Evaluation.hpp>
 #include <opm/material/eos/CubicEOS.hpp>
-#include <opm/material/eos/CubicEOSDerivatives.hpp>
-#include <opm/material/fluidsystems/PhasePropertyDerivatives.hpp>
+#include <opm/material/eos/EosKernels.hpp>
 #include <opm/material/fluidsystems/blackoilpvt/WaterPvtMultiplexer.hpp>
 #include <opm/material/fluidsystems/BaseFluidSystem.hpp>
 #include <opm/material/fluidsystems/PTFlashParameterCache.hpp> // TODO: this is something else need to check
@@ -647,10 +646,10 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          *        fractions of the phase and in its pressure at a constant
          *        temperature: see PhaseProperty.
          *
-         * They are computed by the code generated from the equations of the
-         * cubic equation of state, the volume translation, density() and the
-         * LBC viscosity of viscosity() by bin/genCubicEOSDerivatives.py
-         * (PhasePropertyDerivatives.hpp), from the phase as \p paramCache
+         * They are computed by the code bin/genEosKernels generates from the
+         * C++ of the cubic equation of state, the volume translation,
+         * density() and the LBC viscosity of viscosity() (EosKernels.hpp),
+         * from the phase as \p paramCache
          * holds it after updatePhase() on values. A caller with automatic
          * derivatives assembles its own from these and the derivatives of the
          * phase's mole fractions and pressure, instead of evaluating the
@@ -669,8 +668,7 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                                              PhasePropertyValues& values,
                                              PhasePropertySlopes& slopes)
         {
-            if constexpr (!PhasePropertyDerivatives::available<numComponents>
-                          || !std::is_same_v<Scalar, double>) {
+            if constexpr (!EosKernels::available<numComponents> || !std::is_same_v<Scalar, double>) {
                 return false;
             }
             else {
@@ -679,45 +677,34 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                 constexpr int n = numComponents;
                 const unsigned eosRegionIdx = paramCache.eosRegionIndex();
                 const Scalar T = scalarValue(fluidState.temperature(phaseIdx));
-                std::array<Scalar, n> x, b, s, M, vc, Tc, Mm, sqrtMm, pca, mys;
+                const Scalar p = scalarValue(fluidState.pressure(phaseIdx));
+                const Scalar Vm = paramCache.molarVolume(phaseIdx);
+                if (!(Vm > CubicEOS::minMolarVolume)
+                    || !(p * Vm / (Constants<Scalar>::R * T) > paramCache.B(phaseIdx))) {
+                    return false;
+                }
+                std::array<Scalar, n> x, b, s, M, Tc, pc, vc, mys;
                 std::array<Scalar, n * n> a;
                 for (unsigned i = 0; i < n; ++i) {
                     x[i] = scalarValue(fluidState.moleFraction(phaseIdx, i));
-                    // the mixing rule clamps a mole fraction to [0, 1]
-                    if (!(x[i] >= 0.0 && x[i] <= 1.0)) {
-                        return false;
-                    }
                     b[i] = paramCache.Bi(phaseIdx, i);
                     s[i] = volumeShift(i, eosRegionIdx);
+                    M[i] = molarMass(i);
+                    Tc[i] = criticalTemperature(i, eosRegionIdx);
+                    pc[i] = criticalPressure(i, eosRegionIdx);
+                    vc[i] = criticalVolume(i, eosRegionIdx);
+                    mys[i] = ViscosityModel::lowPressureViscosity(T, i, eosRegionIdx);
                     for (unsigned j = 0; j < n; ++j) {
                         a[i * n + j] = paramCache.aCache(phaseIdx, i, j);
                     }
-                    // the component constants as ViscosityModels::LBCWithMolarDensity() takes them
-                    M[i] = molarMass(i);
-                    vc[i] = criticalVolume(i, eosRegionIdx) / prefix::kilo;
-                    Tc[i] = criticalTemperature(i, eosRegionIdx);
-                    Mm[i] = molarMass(i) * prefix::kilo;
-                    sqrtMm[i] = std::sqrt(Mm[i]);
-                    pca[i] = criticalPressure(i, eosRegionIdx) / unit::atm;
-                    mys[i] = ViscosityModel::lowPressureViscosity(T, i, eosRegionIdx);
-                }
-                const Scalar p = scalarValue(fluidState.pressure(phaseIdx));
-                const Scalar Vm = paramCache.molarVolume(phaseIdx);
-                const Scalar B = paramCache.B(phaseIdx);
-                const Scalar R = Constants<Scalar>::R;
-                // the compressibility factor as CubicEOS computes it
-                const Scalar Z = p * Vm / (R * T);
-                if (!(Vm > CubicEOS::minMolarVolume) || !(Z > B)) {
-                    return false;
                 }
                 std::array<Scalar, numPhaseProperties * (n + 1)> slope;
-                PhasePropertyDerivatives::phaseProperties<n>(
-                    x.data(), a.data(), b.data(), s.data(), M.data(), vc.data(), Tc.data(),
-                    Mm.data(), sqrtMm.data(), pca.data(), mys.data(), lbcCoefficients().data(),
-                    paramCache.A(phaseIdx), B, Z, paramCache.m1(phaseIdx), paramCache.m2(phaseIdx),
-                    p, T, R, values.data(), slope.data());
-                // LBCWithMolarDensity() throws for a viscosity that is not positive
-                if (!(values[viscosityIdx] > 0.0)) {
+                const bool traced = EosKernels::phaseProperties<n>(
+                    x.data(), a.data(), b.data(), s.data(), M.data(), Tc.data(), pc.data(), vc.data(),
+                    mys.data(), lbcCoefficients().data(), paramCache.A(phaseIdx), paramCache.B(phaseIdx),
+                    paramCache.m1(phaseIdx), paramCache.m2(phaseIdx), Vm, p, T, values.data(), slope.data());
+                // the translated volume is positive where correctedMolarVolume() does not throw
+                if (!traced || !(values[correctedMolarVolumeIdx] > 0.0)) {
                     return false;
                 }
                 for (unsigned q = 0; q < numPhaseProperties; ++q) {
@@ -802,8 +789,8 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
          * Where the phase is regular, mole fractions in [0, 1], the root of
          * its cubic above the covolume and the volume floor and every
          * coefficient inside its limits, the coefficients and derivatives are
-         * those of the code generated from the equation of state by
-         * bin/genCubicEOSDerivatives.py (CubicEOSDerivatives.hpp), from the
+         * those of the code bin/genEosKernels generates from the C++ of the
+         * equation of state (EosKernels.hpp), from the
          * phase as \p paramCache holds it after updatePhase(). Elsewhere, and
          * for a number of components not generated, they are those of
          * automatic differentiation of fugacityCoefficients(), the equation of
@@ -833,7 +820,7 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             assert(phaseIdx == static_cast<unsigned>(oilPhaseIdx)
                    || phaseIdx == static_cast<unsigned>(gasPhaseIdx));
 
-            if constexpr (CubicEOSDerivatives::available<numComponents>
+            if constexpr (EosKernels::available<numComponents>
                           && std::is_same_v<ParamCacheEval, double> && std::is_same_v<Scalar, double>) {
                 if (generatedDerivatives_(fluidState, paramCache, phaseIdx, fugCoeffs,
                                           lnPhiDerivatives, lnPhiPressureDerivatives)) {
@@ -1028,8 +1015,9 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             }
         };
 
-        //! fugacityCoefficientsAndDerivatives() from the generated code, where the
-        //! phase is regular; false where it is not.
+        //! fugacityCoefficientsAndDerivatives() from the code generated from the
+        //! C++ (EosKernels.hpp) where the phase takes the traced path, the
+        //! path of a regular phase; false elsewhere.
         template <class FluidState, class ParamCache, class Coefficients, class Derivatives>
         static bool generatedDerivatives_(const FluidState& fluidState,
                                           const ParamCache& paramCache,
@@ -1039,16 +1027,13 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                                           Coefficients* lnPhiPressureDerivatives)
         {
             constexpr int n = numComponents;
+            const unsigned eosRegionIdx = paramCache.eosRegionIndex();
             std::array<Scalar, n> x, b, s, lnPhi, dp;
             std::array<Scalar, n * n> a, dx;
             for (unsigned i = 0; i < n; ++i) {
                 x[i] = scalarValue(fluidState.moleFraction(phaseIdx, i));
-                // the mixing rule clamps a mole fraction to [0, 1]
-                if (!(x[i] >= 0.0 && x[i] <= 1.0)) {
-                    return false;
-                }
                 b[i] = paramCache.Bi(phaseIdx, i);
-                s[i] = volumeShift(i, paramCache.eosRegionIndex());
+                s[i] = volumeShift(i, eosRegionIdx);
                 for (unsigned j = 0; j < n; ++j) {
                     a[i * n + j] = paramCache.aCache(phaseIdx, i, j);
                 }
@@ -1058,32 +1043,33 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
             const Scalar Vm = paramCache.molarVolume(phaseIdx);
             const Scalar A = paramCache.A(phaseIdx);
             const Scalar B = paramCache.B(phaseIdx);
-            // the compressibility factor as CubicEOS computes it
-            const Scalar Z = p * Vm / (Constants<Scalar>::R * T);
-            if (!(Vm > CubicEOS::minMolarVolume) || !(Z > B)) {
+            // the root above the covolume and the volume floor (CubicEOS throws or floors there)
+            if (!(Vm > CubicEOS::minMolarVolume) || !(p * Vm / (Constants<Scalar>::R * T) > B)) {
                 return false;
             }
+            const bool withComposition = lnPhiDerivatives != nullptr;
+            const bool withPressure = lnPhiPressureDerivatives != nullptr;
             const Scalar m1 = paramCache.m1(phaseIdx);
             const Scalar m2 = paramCache.m2(phaseIdx);
-            if (lnPhiDerivatives != nullptr && lnPhiPressureDerivatives != nullptr) {
-                CubicEOSDerivatives::lnPhiDerivatives<n, true, true>(
-                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
-                    lnPhi.data(), dx.data(), dp.data());
+            bool traced;
+            if (withComposition && withPressure) {
+                traced = EosKernels::lnPhi<n, true, true>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                          Vm, p, T, lnPhi.data(), dx.data(), dp.data());
             }
-            else if (lnPhiDerivatives != nullptr) {
-                CubicEOSDerivatives::lnPhiDerivatives<n, true, false>(
-                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
-                    lnPhi.data(), dx.data(), dp.data());
+            else if (withComposition) {
+                traced = EosKernels::lnPhi<n, true, false>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                           Vm, p, T, lnPhi.data(), dx.data(), dp.data());
             }
-            else if (lnPhiPressureDerivatives != nullptr) {
-                CubicEOSDerivatives::lnPhiDerivatives<n, false, true>(
-                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
-                    lnPhi.data(), dx.data(), dp.data());
+            else if (withPressure) {
+                traced = EosKernels::lnPhi<n, false, true>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                           Vm, p, T, lnPhi.data(), dx.data(), dp.data());
             }
             else {
-                CubicEOSDerivatives::lnPhiDerivatives<n, false, false>(
-                    x.data(), a.data(), b.data(), s.data(), A, B, Z, m1, m2, p,
-                    lnPhi.data(), dx.data(), dp.data());
+                traced = EosKernels::lnPhi<n, false, false>(x.data(), a.data(), b.data(), s.data(), A, B, m1, m2,
+                                                            Vm, p, T, lnPhi.data(), dx.data(), dp.data());
+            }
+            if (!traced) {
+                return false;
             }
             for (unsigned i = 0; i < n; ++i) {
                 const Scalar coefficient = std::exp(lnPhi[i]);
@@ -1094,14 +1080,14 @@ compositionalRegionParams(const CompositionalConfig& config, const std::size_t e
                 }
                 fugCoeffs[i] = coefficient * paramCache.volumeTranslationFactor(phaseIdx, i);
             }
-            if (lnPhiDerivatives != nullptr) {
+            if (withComposition) {
                 for (unsigned i = 0; i < n; ++i) {
                     for (unsigned j = 0; j < n; ++j) {
                         (*lnPhiDerivatives)[i][j] = dx[i * n + j];
                     }
                 }
             }
-            if (lnPhiPressureDerivatives != nullptr) {
+            if (withPressure) {
                 for (unsigned i = 0; i < n; ++i) {
                     (*lnPhiPressureDerivatives)[i] = dp[i];
                 }

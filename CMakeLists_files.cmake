@@ -729,6 +729,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_cubiceos_finite_guard.cpp
   tests/material/test_eclblackoilfluidsystemnonstatic.cpp
   tests/material/test_eclblackoilpvt.cpp
+  tests/material/test_eos_kernels_drift.cpp
   tests/material/test_eos_omega.cpp
   tests/material/test_eos_regions.cpp
   tests/material/test_fluidmatrixinteractions.cpp
@@ -1441,7 +1442,7 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/densead/EvaluationSpecializations.hpp
   opm/material/densead/Math.hpp
   opm/material/eos/CubicEOS.hpp
-  opm/material/eos/CubicEOSDerivatives.hpp
+  opm/material/eos/EosKernels.hpp
   opm/material/eos/CubicEOSParams.hpp
   opm/material/eos/PRParams.hpp
   opm/material/eos/PengRobinson.hpp
@@ -1536,7 +1537,6 @@ list(APPEND PUBLIC_HEADER_FILES
   opm/material/fluidsystems/H2ON2LiquidPhaseFluidSystem.hpp
   opm/material/fluidsystems/LiquidPhase.hpp
   opm/material/fluidsystems/NullParameterCache.hpp
-  opm/material/fluidsystems/PhasePropertyDerivatives.hpp
   opm/material/fluidsystems/PTFlashParameterCache.hpp
   opm/material/fluidsystems/ParameterCacheBase.hpp
   opm/material/fluidsystems/PhaseUsageInfo.hpp
