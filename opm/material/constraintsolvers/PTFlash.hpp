@@ -804,6 +804,38 @@ protected:
         }
     }
 
+    /*!
+     * \brief Whether a single phase of composition \p z, whose equation of state
+     *        has one root, lies on the vapour branch: its molar volume exceeds the
+     *        pseudo-critical volume \f$\sum_i z_i V_{c,i}\f$.
+     *
+     * Below its critical temperature a near-pure fluid has one root on either
+     * side of the pressures with three; the root on the low-pressure side is the
+     * vapour that the three-root states next to it are labelled. With three
+     * roots the stability test has chosen the phase, and this returns false.
+     */
+    template <class FlashFluidState, class Vector>
+    static bool singleRootIsVapour_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx)
+    {
+        using ParamCache =
+            typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
+        ParamCache param_cache(eosRegionIdx);
+        param_cache.updatePhase(fluid_state, oilPhaseIdx);
+        const Scalar liquid_root = Opm::getValue(param_cache.molarVolume(oilPhaseIdx));
+        param_cache.updatePhase(fluid_state, gasPhaseIdx);
+        const Scalar vapour_root = Opm::getValue(param_cache.molarVolume(gasPhaseIdx));
+        if (liquid_root != vapour_root) {
+            return false;
+        }
+        Scalar critical_volume = 0;
+        for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+            // m3/kmol to m3/mol
+            critical_volume += Opm::getValue(z[compIdx])
+                * FluidSystem::criticalVolume(compIdx, eosRegionIdx) * 1.e-3;
+        }
+        return vapour_root > critical_volume;
+    }
+
     template <class Vector, class FlashFluidState>
     static typename Vector::field_type li_single_phase_label_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx, int verbosity)
     {
@@ -813,9 +845,10 @@ protected:
         // Get temperature
         const auto& T = fluid_state.temperature(0);
 
-        // If temperature is below estimated critical temperature --> phase = liquid; else vapor
+        // If temperature is below estimated critical temperature --> phase = liquid; else vapor.
+        // A single root on the vapour branch is vapour at any temperature.
         typename Vector::field_type L;
-        if (T < Tc_est) {
+        if (T < Tc_est && !singleRootIsVapour_(fluid_state, z, eosRegionIdx)) {
             // Liquid
             L = 1.0;
 
@@ -831,7 +864,8 @@ protected:
 
             // Print
             if (verbosity >= 1) {
-                OpmLog::debug(fmt::format("Cell is single-phase, vapor (L = 0.0) due to Li's phase labeling method giving T >= Tc_est ({} >= {})!",
+                OpmLog::debug(fmt::format("Cell is single-phase, vapor (L = 0.0): T >= Tc_est from Li's phase labeling method, "
+                                          "or a single root on the vapour branch (T = {}, Tc_est = {})!",
                                          T, Tc_est));
             }
         }
