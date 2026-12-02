@@ -542,11 +542,9 @@ protected:
         // The coefficients the phase's parameters read with its pure parameters.
         const auto computeShift = [&](const auto& params) {
             for (unsigned compIdx = 0; compIdx < FluidSystem::numComponents; ++compIdx) {
+                // A component without a shift adds a zero, so it needs no case
+                // of its own.
                 const auto componentShift = params.volumeShift(compIdx);
-                // A component without a shift adds nothing.
-                if (componentShift == 0) {
-                    continue;
-                }
                 const Scalar b = params.Bi(compIdx) * RT_p;
                 shift += decay<Scalar>(fluidState.moleFraction(phaseIdx, compIdx))
                        * componentShift * b;
