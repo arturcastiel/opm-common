@@ -494,7 +494,14 @@ protected:
             }
             // A cell whose last test left a certificate skips the test where the
             // certificate shows the feed stable (PTFlashCertificate.hpp).
-            typename CertifiedSkip::Check certificate(fluid_state, z_scalar, eosRegionIdx);
+            typename CertifiedSkip::Check certificate(
+                fluid_state, z_scalar, eosRegionIdx,
+                [](const auto& cache, const unsigned phase_idx, const Scalar pressure,
+                   const Scalar temperature, const std::array<Scalar, numComponents>& x,
+                   Dune::FieldMatrix<Scalar, numComponents, numComponents>& derivatives) {
+                    return fugacityCompositionDerivatives_(cache, phase_idx, pressure,
+                                                           temperature, x, derivatives);
+                });
             if (certificate.skip()) {
                 // what the test does for a stable feed
                 is_single_phase = true;

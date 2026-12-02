@@ -741,6 +741,7 @@ list(APPEND DUNE_TEST_SOURCE_FILES
   tests/material/test_pengrobinson.cpp
   tests/material/test_phflash.cpp
   tests/material/test_ptflash_certified_skip.cpp
+  tests/material/test_ptflash_remote_certificate.cpp
   tests/material/test_ptflash_jacobian_reuse.cpp
   tests/material/test_ptflash_newton_residual_scale.cpp
   tests/material/test_ptflash_pressure_derivatives.cpp
