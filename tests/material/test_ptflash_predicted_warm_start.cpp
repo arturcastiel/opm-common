@@ -40,6 +40,7 @@
 
 #include <array>
 #include <cmath>
+#include <cstring>
 
 using Scalar = double;
 using PTFlashMethod = Opm::PTFlashMethod;
@@ -160,6 +161,43 @@ BOOST_AUTO_TEST_CASE(PredictedWarmStartReachesTheColdAnswer)
                               1e-6 * std::abs(cold.L().derivative(0)));
             if (relativeChange < 0.1) {
                 BOOST_CHECK_LE(predicted_steps, warm_steps);
+            }
+        }
+    }
+}
+
+// Keeping only what the prediction reads of the previous answer gives the
+// flash the same start: the same answer to the bit, derivatives included,
+// whether the prediction is taken or not (the largest change).
+BOOST_AUTO_TEST_CASE(PreviousAnswerGivesTheSameBits)
+{
+    constexpr Scalar pressure = 60.e5;
+    constexpr Scalar temperature = 300.0;
+    auto previous = makeColdState(pressure, temperature);
+    BOOST_REQUIRE(!PtFlash::solve(previous, PTFlashMethod::SsiNewton, flashTolerance, 0));
+    const PtFlash::PreviousAnswer<Evaluation> kept(previous);
+    const auto sameBits = [](const Evaluation& a, const Evaluation& b)
+    {
+        return std::memcmp(&a, &b, sizeof(Evaluation)) == 0;
+    };
+    for (const Scalar relativeChange : {1e-3, 1e-2, 0.3, 3.0}) {
+        BOOST_TEST_CONTEXT("relative pressure change " << relativeChange)
+        {
+            const Scalar next_pressure = pressure * (1 + relativeChange);
+            auto fromState = makeState(next_pressure, temperature, {1., 1., 1.}, -1.);
+            auto fromKept = fromState;
+            const bool singleFromState = PtFlash::solve(fromState, previous, PTFlashMethod::SsiNewton,
+                                                        flashTolerance, 0);
+            const bool singleFromKept = PtFlash::solve(fromKept, kept, PTFlashMethod::SsiNewton,
+                                                       flashTolerance, 0);
+            BOOST_CHECK_EQUAL(singleFromState, singleFromKept);
+            BOOST_CHECK(sameBits(fromState.L(), fromKept.L()));
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                BOOST_CHECK(sameBits(fromState.K(compIdx), fromKept.K(compIdx)));
+                for (const unsigned phaseIdx : {FluidSystem::oilPhaseIdx, FluidSystem::gasPhaseIdx}) {
+                    BOOST_CHECK(sameBits(fromState.moleFraction(phaseIdx, compIdx),
+                                         fromKept.moleFraction(phaseIdx, compIdx)));
+                }
             }
         }
     }

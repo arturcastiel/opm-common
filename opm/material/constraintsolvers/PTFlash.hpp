@@ -53,6 +53,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -228,11 +229,13 @@ public:
      * \f$\ln K_i\f$ by more than one; the flash then starts from the
      * previous K and L. A single-phase answer hands on its K and L.
      *
+     * \p previous is a fluid state or a PreviousAnswer of one.
+     *
      * \return Whether the mixture is single-phase.
      */
-    template <class FluidState>
+    template <class FluidState, class Previous>
     static bool solve(FluidState& fluid_state,
-                      const FluidState& previous,
+                      const Previous& previous,
                       PTFlashMethod twoPhaseMethod,
                       Scalar flash_tolerance,
                       const unsigned eosRegionIdx,
@@ -246,6 +249,66 @@ public:
         }
         return solve(fluid_state, twoPhaseMethod, flash_tolerance, eosRegionIdx, verbosity);
     }
+
+    /*!
+     * \brief What solve() with a previous answer reads of that answer.
+     *
+     * K, L and the liquid and vapour compositions with their derivatives, and
+     * the values of the phase pressures, the temperature and the overall
+     * composition, copied from a fluid state with these accessors: solve()
+     * gives the same answer from this as from the fluid state.
+     */
+    template <class Evaluation>
+    class PreviousAnswer
+    {
+    public:
+        template <class FluidState>
+        explicit PreviousAnswer(const FluidState& fluid_state)
+            : L_(fluid_state.L())
+            , temperature_(Opm::getValue(fluid_state.temperature(0)))
+        {
+            for (int phaseIdx = 0; phaseIdx < numPhases; ++phaseIdx) {
+                pressure_[phaseIdx] = Opm::getValue(fluid_state.pressure(phaseIdx));
+            }
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                K_[compIdx] = fluid_state.K(compIdx);
+                z_[compIdx] = Opm::getValue(fluid_state.moleFraction(compIdx));
+                x_[compIdx] = fluid_state.moleFraction(oilPhaseIdx, compIdx);
+                y_[compIdx] = fluid_state.moleFraction(gasPhaseIdx, compIdx);
+            }
+        }
+
+        const Evaluation& L() const
+        { return L_; }
+
+        const Evaluation& K(unsigned compIdx) const
+        { return K_[compIdx]; }
+
+        Scalar pressure(unsigned phaseIdx) const
+        { return pressure_[phaseIdx]; }
+
+        Scalar temperature(unsigned /*phaseIdx*/) const
+        { return temperature_; }
+
+        Scalar moleFraction(unsigned compIdx) const
+        { return z_[compIdx]; }
+
+        //! of the liquid (oilPhaseIdx) or the vapour (gasPhaseIdx)
+        const Evaluation& moleFraction(unsigned phaseIdx, unsigned compIdx) const
+        {
+            assert(phaseIdx == oilPhaseIdx || phaseIdx == gasPhaseIdx);
+            return phaseIdx == oilPhaseIdx ? x_[compIdx] : y_[compIdx];
+        }
+
+    private:
+        Evaluation L_;
+        Scalar temperature_;
+        std::array<Scalar, numPhases> pressure_;
+        std::array<Evaluation, numComponents> K_;
+        std::array<Scalar, numComponents> z_;
+        std::array<Evaluation, numComponents> x_;
+        std::array<Evaluation, numComponents> y_;
+    };
 
     /*!
      * \brief Calculates the chemical equilibrium from the component
@@ -366,8 +429,8 @@ protected:
      * \brief The first-order prediction of solve() with a previous answer:
      *        K and L of \p fluid_state from it, or false when it is not taken.
      */
-    template <class FluidState>
-    static bool predictSplit_(FluidState& fluid_state, const FluidState& previous)
+    template <class FluidState, class Previous>
+    static bool predictSplit_(FluidState& fluid_state, const Previous& previous)
     {
         using InputEval = typename FluidState::ValueType;
         constexpr int num_vars = InputEval::numVars;
