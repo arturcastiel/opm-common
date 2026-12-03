@@ -55,6 +55,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -317,7 +318,79 @@ public:
         return is_single_phase;
     }
 
+    //! The parameter cache on values of the flash's phases.
+    using ScalarParameterCache = typename FluidSystem::template ParameterCache<Scalar>;
+
+    /*!
+     * \brief The parameter cache on values that this thread's last two-phase
+     *        derivative pass updated for the oil and then the gas phase, if
+     *        that was at exactly the given state; else nullptr.
+     *
+     * The state is compared bit for bit: the EOS region, the temperature and
+     * both phases' pressures and mole fractions. A caller that would update a
+     * new cache at that state for both phases, in that order, gets the same
+     * cache from it.
+     */
+    template <class ScalarFluidState>
+    static const ScalarParameterCache* lastTwoPhaseCache(const ScalarFluidState& state,
+                                                         const unsigned eosRegionIdx)
+    {
+        const auto& kept = lastTwoPhaseCache_;
+        if (!kept.cache || kept.eosRegionIdx != eosRegionIdx
+            || !sameBits_(kept.temperature, Opm::getValue(state.temperature(0)))) {
+            return nullptr;
+        }
+        for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
+                                        static_cast<unsigned>(gasPhaseIdx)}) {
+            const int row = phaseIdx == static_cast<unsigned>(oilPhaseIdx) ? 0 : 1;
+            if (!sameBits_(kept.pressure[row], Opm::getValue(state.pressure(phaseIdx)))) {
+                return nullptr;
+            }
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                if (!sameBits_(kept.moleFraction[row][compIdx],
+                               Opm::getValue(state.moleFraction(phaseIdx, compIdx)))) {
+                    return nullptr;
+                }
+            }
+        }
+        return &*kept.cache;
+    }
+
 protected:
+    //! The cache of the last two-phase derivative pass and its state.
+    struct KeptTwoPhaseCache
+    {
+        std::optional<ScalarParameterCache> cache;
+        unsigned eosRegionIdx = 0;
+        Scalar temperature = 0.0;
+        std::array<Scalar, 2> pressure{};
+        std::array<std::array<Scalar, numComponents>, 2> moleFraction{};
+    };
+    static inline thread_local KeptTwoPhaseCache lastTwoPhaseCache_;
+
+    static bool sameBits_(const Scalar a, const Scalar b)
+    { return std::memcmp(&a, &b, sizeof(Scalar)) == 0; }
+
+    template <class FlashFluidStateScalar>
+    static void keepTwoPhaseCache_(const FlashFluidStateScalar& fluid_state_scalar,
+                                   const unsigned eosRegionIdx,
+                                   const ScalarParameterCache& param_cache)
+    {
+        auto& kept = lastTwoPhaseCache_;
+        kept.cache = param_cache;
+        kept.eosRegionIdx = eosRegionIdx;
+        kept.temperature = Opm::getValue(fluid_state_scalar.temperature(0));
+        for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
+                                        static_cast<unsigned>(gasPhaseIdx)}) {
+            const int row = phaseIdx == static_cast<unsigned>(oilPhaseIdx) ? 0 : 1;
+            kept.pressure[row] = Opm::getValue(fluid_state_scalar.pressure(phaseIdx));
+            for (unsigned compIdx = 0; compIdx < numComponents; ++compIdx) {
+                kept.moleFraction[row][compIdx]
+                    = Opm::getValue(fluid_state_scalar.moleFraction(phaseIdx, compIdx));
+            }
+        }
+    }
+
     //! The parameter cache of the scalar stages of a flash.
     template <class FlashFluidState>
     using StageCache =
@@ -3546,7 +3619,8 @@ protected:
                                            ComponentMatrix* liquid_jacobian,
                                            ComponentMatrix* vapour_jacobian,
                                            FugacityStateColumns* fugacity_state,
-                                           PhaseCoefficients* fugacity_coefficients = nullptr)
+                                           PhaseCoefficients* fugacity_coefficients = nullptr,
+                                           const bool keepCache = false)
     {
         using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
         ParamCache param_cache(eosRegionIdx);
@@ -3582,6 +3656,9 @@ protected:
                     (*fugacity_state)[i][liquid ? 0 : 1] = liquid ? column : -column;
                 }
             }
+        }
+        if (keepCache) {
+            keepTwoPhaseCache_(fluid_state_scalar, eosRegionIdx, param_cache);
         }
     }
 
@@ -3834,10 +3911,12 @@ protected:
             // The fugacity rows of dF/du and the pressure columns of dF/ds on
             // values; only the temperature column of a thermal flash needs
             // automatic differentiation.
+            // the cache at the answer, for the caller's phase properties
             analyticFugacityJacobians_(fluid_state_scalar, eosRegionIdx,
                                        reuse_newton ? nullptr : &liquid_jacobian,
                                        reuse_newton ? nullptr : &vapour_jacobian,
-                                       &fugacity_state);
+                                       &fugacity_state, /*fugacity_coefficients=*/nullptr,
+                                       /*keepCache=*/true);
             if constexpr (isThermal) {
                 // A caller's temperature without derivatives, as the P-H
                 // flash passes it, multiplies that column by zero.
