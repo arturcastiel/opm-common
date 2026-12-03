@@ -156,6 +156,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <vector>
 
 namespace Opm {
 
@@ -287,38 +288,52 @@ struct PTFlashCertificateCounters
 };
 
 /*!
+ * \brief What the remote certificate keeps of a cell's last test whose trials
+ *        both collapsed: the state, and once computed its plane, J and the
+ *        slopes of J.
+ */
+template <class Scalar, int numComponents>
+struct PTFlashRemoteState
+{
+    static constexpr int numEntries = numComponents * (numComponents + 1) / 2;
+
+    //! the plane and J computed, and the slopes
+    bool ready = false;
+    bool slopes = false;
+    Scalar pressure = 0;
+    Scalar temperature = 0;
+    std::array<Scalar, numComponents> composition{};
+    std::array<Scalar, numComponents> plane{};
+    //! J of the feed and the slopes Lambda, Pi (lower triangles, row by row)
+    std::array<Scalar, numEntries> curvature{};
+    std::array<Scalar, numEntries> compositionSlope{};
+    std::array<Scalar, numEntries> pressureSlope{};
+};
+
+/*!
  * \brief What a cell keeps of its last stability test that found it stable:
  *        the state, the smallest non-trivial trial distance and the feed's
- *        tangent plane on the oil and on the gas root.
+ *        tangent plane on the oil and on the gas root; or, where both trials
+ *        collapsed, the remote certificate's state.
  */
 template <class Scalar, int numComponents>
 struct PTFlashCertificate
 {
-    static constexpr int numEntries = numComponents * (numComponents + 1) / 2;
-
     bool valid = false;
+    //! The remote certificate keeps a state (in remoteState), and how many
+    //! checks failed in a row and how many tests the cell waits.
+    bool remote = false;
+    unsigned char remoteFailures = 0;
+    unsigned char remoteWait = 0;
     int cellIdx = -1;
     Scalar pressure = 0;
     Scalar temperature = 0;
     Scalar margin = 0;
     std::array<std::array<Scalar, numComponents>, 2> plane{};
-
-    //! The remote certificate: the state of the last test whose trials both
-    //! collapsed, and its curvature data once computed (remoteReady).
-    bool remote = false;
-    bool remoteReady = false;
-    bool remoteSlopes = false;
-    //! consecutive failed checks, and tests to run before the next check
-    unsigned char remoteFailures = 0;
-    unsigned char remoteWait = 0;
-    Scalar remotePressure = 0;
-    Scalar remoteTemperature = 0;
-    std::array<Scalar, numComponents> remoteComposition{};
-    std::array<Scalar, numComponents> remotePlane{};
-    //! J of the feed and the slopes Lambda, Pi (lower triangles, row by row)
-    std::array<Scalar, numEntries> curvature{};
-    std::array<Scalar, numEntries> compositionSlope{};
-    std::array<Scalar, numEntries> pressureSlope{};
+    //! The state of the last test whose trials both collapsed, with its
+    //! curvature data: empty until the cell keeps one, so a cell costs one
+    //! empty vector where the remote certificate is off.
+    std::vector<PTFlashRemoteState<Scalar, numComponents>> remoteState;
 };
 
 /*!
@@ -383,6 +398,7 @@ class PTFlashCertifiedSkip
     static constexpr int gasPhaseIdx = FluidSystem::gasPhaseIdx;
     using Scope = PTFlashCertificateScope<Scalar, numComponents>;
     using Certificate = typename Scope::Certificate;
+    using RemoteState = PTFlashRemoteState<Scalar, numComponents>;
     using Settings = PTFlashCertificateSettings;
     using Counters = PTFlashCertificateCounters;
     using Plane = std::array<std::array<Scalar, numComponents>, 2>;
@@ -455,7 +471,7 @@ public:
             Certificate& certificate = scope_->certificate();
             const bool same_cell = certificate.cellIdx == scope_->cellIdx();
             if (Settings::remote() && certificate.remote && same_cell
-                && certificate.remoteTemperature == temperature_) {
+                && certificate.remoteState.front().temperature == temperature_) {
                 checkRemote_(certificate, fluid_state, z, eosRegionIdx, curvature);
                 return;
             }
@@ -620,13 +636,14 @@ public:
             // otherwise a refusal means the move was too large
             bool useless = false;
             bool certified = false;
-            if (!certificate.remoteReady) {
-                if (!remoteData_(certificate, fluid_state, eosRegionIdx, curvature, false)) {
+            RemoteState& state = certificate.remoteState.front();
+            if (!state.ready) {
+                if (!remoteData_(state, fluid_state, eosRegionIdx, curvature, false)) {
                     ++counters.remoteNoData;
                     useless = true;
                 }
                 else {
-                    useless = !remoteCertifies_(certificate, Scalar{0}, Scalar{0}, false);
+                    useless = !remoteCertifies_(state, Scalar{0}, Scalar{0}, false);
                 }
             }
             if (!useless) {
@@ -636,12 +653,12 @@ public:
                     ++counters.remoteTwoRoots;
                 }
                 else {
-                    const Scalar e = remoteShift_(certificate);
-                    const Scalar log_ratio = std::log(pressure_ / certificate.remotePressure);
+                    const Scalar e = remoteShift_(state);
+                    const Scalar log_ratio = std::log(pressure_ / state.pressure);
                     // without the slopes (epsilon = 0) the test can only pass more
-                    if (remoteCertifies_(certificate, e, log_ratio, false)) {
-                        if (!certificate.remoteSlopes) {
-                            if (remoteData_(certificate, fluid_state, eosRegionIdx, curvature, true)) {
+                    if (remoteCertifies_(state, e, log_ratio, false)) {
+                        if (!state.slopes) {
+                            if (remoteData_(state, fluid_state, eosRegionIdx, curvature, true)) {
                                 ++counters.remoteData;
                             }
                             else {
@@ -650,9 +667,9 @@ public:
                             }
                         }
                         if (!useless) {
-                            certified = remoteCertifies_(certificate, e, log_ratio, true);
+                            certified = remoteCertifies_(state, e, log_ratio, true);
                             useless = !certified
-                                && !remoteCertifies_(certificate, Scalar{0}, Scalar{0}, true);
+                                && !remoteCertifies_(state, Scalar{0}, Scalar{0}, true);
                         }
                     }
                 }
@@ -685,13 +702,20 @@ public:
                 if (!(getValue(z[compIdx]) > 0)) {
                     return;
                 }
-                certificate.remoteComposition[compIdx] = getValue(z[compIdx]);
             }
+            if (certificate.remoteState.empty()) {
+                certificate.remoteState.resize(1);
+            }
+            RemoteState& state = certificate.remoteState.front();
+            for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
+                state.composition[compIdx] = getValue(z[compIdx]);
+            }
+            state.ready = false;
+            state.slopes = false;
+            state.pressure = pressure_;
+            state.temperature = temperature_;
             certificate.remote = true;
-            certificate.remoteReady = false;
             certificate.cellIdx = scope_->cellIdx();
-            certificate.remotePressure = pressure_;
-            certificate.remoteTemperature = temperature_;
             ++Counters::get().remoteStates;
         }
 
@@ -705,7 +729,7 @@ public:
          *         real root or cannot be evaluated
          */
         template <class FlashFluidState, class Curvature>
-        static bool remoteData_(Certificate& certificate,
+        static bool remoteData_(RemoteState& state,
                                 const FlashFluidState& fluid_state,
                                 const unsigned eosRegionIdx,
                                 const Curvature& curvature,
@@ -713,20 +737,20 @@ public:
         {
             using CubicEOS = Opm::CubicEOS<Scalar, FluidSystem>;
             using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
-            const Scalar temperature = certificate.remoteTemperature;
-            const Vector& z = certificate.remoteComposition;
-            FlashFluidState state = fluid_state;
+            const Scalar temperature = state.temperature;
+            const Vector& z = state.composition;
+            FlashFluidState kept_state = fluid_state;
             // J at (p, w) on the one real root; the plane too, if asked.
             const auto evaluate = [&](const Scalar p, const Vector& w, Matrix& J, Vector* plane) {
-                state.setPressure(oilPhaseIdx, p);
-                state.setPressure(gasPhaseIdx, p);
+                kept_state.setPressure(oilPhaseIdx, p);
+                kept_state.setPressure(gasPhaseIdx, p);
                 for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
-                    state.setMoleFraction(oilPhaseIdx, compIdx, w[compIdx]);
-                    state.setMoleFraction(gasPhaseIdx, compIdx, w[compIdx]);
+                    kept_state.setMoleFraction(oilPhaseIdx, compIdx, w[compIdx]);
+                    kept_state.setMoleFraction(gasPhaseIdx, compIdx, w[compIdx]);
                 }
                 ParamCache param_cache(eosRegionIdx);
-                param_cache.updatePhase(state, gasPhaseIdx);
-                param_cache.updatePhase(state, oilPhaseIdx);
+                param_cache.updatePhase(kept_state, gasPhaseIdx);
+                param_cache.updatePhase(kept_state, oilPhaseIdx);
                 if (getValue(param_cache.molarVolume(gasPhaseIdx))
                     != getValue(param_cache.molarVolume(oilPhaseIdx))) {
                     return false;
@@ -734,7 +758,7 @@ public:
                 if (plane != nullptr) {
                     for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                         const Scalar phi = getValue(CubicEOS::computeFugacityCoefficient(
-                            state, param_cache, oilPhaseIdx, compIdx));
+                            kept_state, param_cache, oilPhaseIdx, compIdx));
                         if (!(phi > 0) || !std::isfinite(phi)) {
                             return false;
                         }
@@ -753,7 +777,7 @@ public:
                 }
                 return true;
             };
-            const Scalar pressure = certificate.remotePressure;
+            const Scalar pressure = state.pressure;
             Matrix J_c, J;
             Vector plane;
             try {
@@ -765,19 +789,19 @@ public:
                     }
                     for (int i = 0; i < numComponents; ++i) {
                         for (int j = 0; j <= i; ++j, ++entry) {
-                            certificate.curvature[entry] = J_c[i][j];
+                            state.curvature[entry] = J_c[i][j];
                         }
                     }
-                    certificate.remotePlane = plane;
-                    certificate.remoteReady = true;
-                    certificate.remoteSlopes = false;
+                    state.plane = plane;
+                    state.ready = true;
+                    state.slopes = false;
                     return true;
                 }
                 // stage two: the slopes, with J_c as kept
                 for (int i = 0; i < numComponents; ++i) {
                     for (int j = 0; j <= i; ++j, ++entry) {
-                        J_c[i][j] = certificate.curvature[entry];
-                        J_c[j][i] = certificate.curvature[entry];
+                        J_c[i][j] = state.curvature[entry];
+                        J_c[j][i] = state.curvature[entry];
                     }
                 }
                 const int largest = static_cast<int>(std::max_element(z.begin(), z.end()) - z.begin());
@@ -788,7 +812,7 @@ public:
                 // Lambda_ij^2 = 2 sum_k ((J_ij(z + h v_k) - J_ij(c)) / h)^2, v_k =
                 // (e_k - e_largest) / sqrt(2): the factor 2 covers the directions
                 // not being orthogonal.
-                std::array<Scalar, Certificate::numEntries> slope2{};
+                std::array<Scalar, RemoteState::numEntries> slope2{};
                 for (int k = 0; k < numComponents; ++k) {
                     if (k == largest) {
                         continue;
@@ -813,8 +837,8 @@ public:
                 entry = 0;
                 for (int i = 0; i < numComponents; ++i) {
                     for (int j = 0; j <= i; ++j, ++entry) {
-                        certificate.compositionSlope[entry] = std::sqrt(slope2[entry]);
-                        certificate.pressureSlope[entry]
+                        state.compositionSlope[entry] = std::sqrt(slope2[entry]);
+                        state.pressureSlope[entry]
                             = std::abs(J[i][j] - J_c[i][j]) / remotePressureStep;
                     }
                 }
@@ -822,22 +846,22 @@ public:
             catch (const std::exception&) {
                 return false;
             }
-            certificate.remoteSlopes = true;
+            state.slopes = true;
             return true;
         }
 
         //! The transfer bound e between the kept state and this feed (one
         //! real root, evaluated by feedPlane_()), B_i at the kept pressure.
-        Scalar remoteShift_(const Certificate& certificate) const
+        Scalar remoteShift_(const RemoteState& state) const
         {
-            const Scalar pressure_ratio = certificate.remotePressure / pressure_;
-            const Scalar log_ratio = std::log(pressure_ / certificate.remotePressure);
+            const Scalar pressure_ratio = state.pressure / pressure_;
+            const Scalar log_ratio = std::log(pressure_ / state.pressure);
             Scalar e = -std::numeric_limits<Scalar>::infinity();
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 const Scalar B = B_[compIdx] * pressure_ratio;
                 const Scalar trial_shift
                     = log_ratio >= 0 ? (1 - B) * log_ratio : -B * log_ratio;
-                e = std::max(e, plane_[0][compIdx] - certificate.remotePlane[compIdx] + trial_shift);
+                e = std::max(e, plane_[0][compIdx] - state.plane[compIdx] + trial_shift);
             }
             return e;
         }
@@ -848,7 +872,7 @@ public:
          *        then 1/4). Without \p slopes it takes epsilon = 0: a necessary
          *        condition only.
          */
-        static bool remoteCertifies_(const Certificate& certificate,
+        static bool remoteCertifies_(const RemoteState& state,
                                      const Scalar e,
                                      const Scalar log_ratio,
                                      const bool slopes)
@@ -864,7 +888,7 @@ public:
                 const Scalar root_r = std::sqrt(r);
                 Vector top;
                 for (int i = 0; i < numComponents; ++i) {
-                    const Scalar z_i = certificate.remoteComposition[i];
+                    const Scalar z_i = state.composition[i];
                     top[i] = std::min(Scalar{1}, z_i + r + std::sqrt(r * r + 2 * z_i * r));
                 }
                 Scalar sum = 0;
@@ -872,8 +896,8 @@ public:
                 for (int i = 0; slopes && i < numComponents; ++i) {
                     for (int j = 0; j <= i; ++j, ++entry) {
                         const Scalar bound = top[i] * top[j]
-                            * std::pow(certificate.compositionSlope[entry] * root_r
-                                           + certificate.pressureSlope[entry] * std::abs(log_ratio),
+                            * std::pow(state.compositionSlope[entry] * root_r
+                                           + state.pressureSlope[entry] * std::abs(log_ratio),
                                        2);
                         sum += i == j ? bound : 2 * bound;
                     }
@@ -886,8 +910,8 @@ public:
                 entry = 0;
                 for (int i = 0; i < numComponents; ++i) {
                     for (int j = 0; j <= i; ++j, ++entry) {
-                        H[i][j] = certificate.curvature[entry];
-                        H[j][i] = certificate.curvature[entry];
+                        H[i][j] = state.curvature[entry];
+                        H[j][i] = state.curvature[entry];
                     }
                     H[i][i] += (1 - lambda - epsilon) / top[i];
                 }
