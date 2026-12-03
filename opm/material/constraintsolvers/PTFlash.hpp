@@ -336,6 +336,17 @@ protected:
         bool one_root = false;
     };
 
+    //! The feed's molar volumes on the oil and on the gas root at the phase
+    //! pressures, where a stage of the flash evaluated them: Li's label of a
+    //! single phase reads them instead of evaluating the roots again.
+    struct FeedVolumes
+    {
+        bool oil = false;
+        bool gas = false;
+        Scalar oil_volume = 0;
+        Scalar gas_volume = 0;
+    };
+
     static constexpr std::size_t numFlashUnknowns = numMisciblePhases * numMiscibleComponents + 1;
     // x, y and L, then both phase pressures and the temperature.
     using JacobianState = std::array<Scalar, numFlashUnknowns + 3>;
@@ -509,6 +520,9 @@ protected:
         // at a point that proves the instability.
         const ScalarVector test_start_K = K_scalar;
         bool test_stopped_early = false;
+        // The feed's molar volumes, from the stability test or the certificate
+        // check, for the label of a single phase.
+        FeedVolumes feed_volumes;
         if (is_cold_start && !split_from_flash_first) {
             if (verbosity >= 1) {
                 OpmLog::debug("Perform stability test (L <= 0 or L >= 1)!");
@@ -528,12 +542,17 @@ protected:
                 is_single_phase = true;
                 setPhaseMoleFractions_(fluid_state, gasPhaseIdx, z_scalar);
                 setPhaseMoleFractions_(fluid_state, oilPhaseIdx, z_scalar);
+                // the check evaluated the feed on both roots
+                const int roots = certificate.feedVolumes(feed_volumes.oil_volume,
+                                                          feed_volumes.gas_volume);
+                feed_volumes.oil = roots >= 1;
+                feed_volumes.gas = roots >= 2;
             }
             else {
                 typename CertifiedSkip::Trials trials;
                 phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar, eosRegionIdx,
                                     verbosity, &stage_cache,
-                                    feed_on_roots, &trials, &test_stopped_early);
+                                    feed_on_roots, &trials, &test_stopped_early, &feed_volumes);
                 certificate.record(is_single_phase, trials, fluid_state, z_scalar, eosRegionIdx);
             }
         }
@@ -644,7 +663,7 @@ protected:
                 if (warm_trials) {
                     phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
                                         eosRegionIdx, verbosity, &stage_cache,
-                                        feed_on_roots);
+                                        feed_on_roots, nullptr, nullptr, &feed_volumes);
                 }
                 // A uniform K vector also represents coincident normalised
                 // compositions and can be a trivial fixed point of the
@@ -655,7 +674,7 @@ protected:
                     K_scalar = wilson_K;
                     phaseStabilityTest_(is_single_phase, K_scalar, fluid_state, z_scalar,
                                         eosRegionIdx, verbosity, &stage_cache,
-                                        feed_on_roots);
+                                        feed_on_roots, nullptr, nullptr, &feed_volumes);
                 }
                 if (!is_single_phase) {
                     OPM_FLASH_COUNT(splitRetries);
@@ -697,7 +716,8 @@ protected:
             setPhaseMoleFractions_(fluid_state, oilPhaseIdx, z_scalar);
             if (!is_negative_flash) {
                 // Cell is one-phase. Use Li's phase labeling method to see if it's liquid or vapor
-                L_scalar = li_single_phase_label_(fluid_state, z_scalar, eosRegionIdx, verbosity);
+                L_scalar = li_single_phase_label_(fluid_state, z_scalar, eosRegionIdx, verbosity,
+                                                  &feed_volumes);
             }
         } else {
             // The converged ratios seed the next warm start. A single-phase
@@ -824,15 +844,24 @@ protected:
      * With one root both labels give it, so a liquid root at or below the
      * pseudo-critical volume answers false whatever the number of roots: the
      * vapour root is evaluated only above it.
+     *
+     * \param volumes If given, the feed's molar volumes a stage of the flash
+     *        evaluated: a root found there is not evaluated again.
      */
     template <class FlashFluidState, class Vector>
-    static bool singleRootIsVapour_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx)
+    static bool singleRootIsVapour_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx,
+                                    const FeedVolumes* volumes = nullptr)
     {
         using ParamCache =
             typename FluidSystem::template ParameterCache<typename FlashFluidState::ValueType>;
         ParamCache param_cache(eosRegionIdx);
-        param_cache.updatePhase(fluid_state, oilPhaseIdx);
-        const Scalar liquid_root = Opm::getValue(param_cache.molarVolume(oilPhaseIdx));
+        const bool oil_known = volumes != nullptr && volumes->oil;
+        const bool gas_known = volumes != nullptr && volumes->gas;
+        if (!oil_known) {
+            param_cache.updatePhase(fluid_state, oilPhaseIdx);
+        }
+        const Scalar liquid_root
+            = oil_known ? volumes->oil_volume : Opm::getValue(param_cache.molarVolume(oilPhaseIdx));
         Scalar critical_volume = 0;
         for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
             // m3/kmol to m3/mol
@@ -842,13 +871,17 @@ protected:
         if (!(liquid_root > critical_volume)) {
             return false;
         }
-        param_cache.updatePhase(fluid_state, gasPhaseIdx);
-        const Scalar vapour_root = Opm::getValue(param_cache.molarVolume(gasPhaseIdx));
+        if (!gas_known) {
+            param_cache.updatePhase(fluid_state, gasPhaseIdx);
+        }
+        const Scalar vapour_root
+            = gas_known ? volumes->gas_volume : Opm::getValue(param_cache.molarVolume(gasPhaseIdx));
         return liquid_root == vapour_root;
     }
 
     template <class Vector, class FlashFluidState>
-    static typename Vector::field_type li_single_phase_label_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx, int verbosity)
+    static typename Vector::field_type li_single_phase_label_(const FlashFluidState& fluid_state, const Vector& z, const unsigned eosRegionIdx, int verbosity,
+                                                              const FeedVolumes* volumes = nullptr)
     {
         const auto Tc_est
             = liPseudoCriticalTemperature_(eosRegionIdx, [&z](int compIdx) { return z[compIdx]; });
@@ -859,7 +892,7 @@ protected:
         // If temperature is below estimated critical temperature --> phase = liquid; else vapor.
         // A single root on the vapour branch is vapour at any temperature.
         typename Vector::field_type L;
-        if (T < Tc_est && !singleRootIsVapour_(fluid_state, z, eosRegionIdx)) {
+        if (T < Tc_est && !singleRootIsVapour_(fluid_state, z, eosRegionIdx, volumes)) {
             // Liquid
             L = 1.0;
 
@@ -1306,13 +1339,16 @@ protected:
      * \param[out] stopped_early If given, a trial may stop at a point that
      *        proves the instability (see checkStability_()), and this tells
      *        whether one did.
+     * \param[out] feed_volumes If given, the feed's molar volumes on the oil
+     *        and the gas root, where the trials evaluated the feed.
      */
     template <class FlashFluidState, class ComponentVector>
     static void phaseStabilityTest_(bool& isStable, ComponentVector& K, FlashFluidState& fluid_state, const ComponentVector& z, const unsigned eosRegionIdx, int verbosity,
                                     StageCache<FlashFluidState>* stage_cache = nullptr,
                                     const RootCoefficients* feed_coefficients = nullptr,
                                     typename CertifiedSkip::Trials* trials = nullptr,
-                                    bool* stopped_early = nullptr)
+                                    bool* stopped_early = nullptr,
+                                    FeedVolumes* feed_volumes = nullptr)
     {
         // The trial composition is evaluated on its candidate phase root. The
         // feed composition supplies the reference fugacities on the opposite
@@ -1354,6 +1390,10 @@ protected:
                         stopped_early != nullptr ? &vapour_trial_proves_instability : nullptr);
         const bool vapour_trial_finds_no_instability = !vapour_trial_proves_instability
             && ((vapour_trial_sum < (1.0 + stabilityTolerance)) || vapour_trial_is_trivial);
+        // The vapour-like trial evaluated the feed on the oil root at the oil
+        // pressure, unless it was given the feed's coefficients.
+        const bool oil_root_evaluated = feed.valid;
+        const Scalar oil_root_volume = Opm::getValue(feed.molar_volume);
 
         // Grow a liquid-like trial from a vapour reference state.
         if (verbosity == 3 || verbosity == 4) {
@@ -1377,6 +1417,12 @@ protected:
             && ((liquid_trial_sum < (1.0 + stabilityTolerance)) || liquid_trial_is_trivial);
         if (stopped_early != nullptr) {
             *stopped_early = vapour_trial_proves_instability || liquid_trial_proves_instability;
+        }
+        // The liquid-like trial left the feed on the gas root at the gas
+        // pressure: evaluated there, or the oil root's evaluation where it is
+        // the same root (one real root at equal pressures, or the same volume).
+        if (feed_volumes != nullptr && oil_root_evaluated) {
+            *feed_volumes = {true, true, oil_root_volume, Opm::getValue(feed.molar_volume)};
         }
 
         // Neither trial phase found a negative tangent-plane distance.

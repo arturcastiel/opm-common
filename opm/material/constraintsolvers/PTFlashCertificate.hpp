@@ -498,6 +498,20 @@ public:
         }
 
         /*!
+         * \brief The feed's molar volumes on the oil and on the gas root, as
+         *        far as the check evaluated them: Li's label of a skipped test
+         *        reads them instead of evaluating the roots again.
+         *
+         * \return how many roots were evaluated: 0, 1 (the oil root) or 2
+         */
+        int feedVolumes(Scalar& oil_volume, Scalar& gas_volume) const
+        {
+            oil_volume = volumes_[0];
+            gas_volume = volumes_[1];
+            return evaluatedRoots_;
+        }
+
+        /*!
          * \brief After a test: a stable result with a non-trivial trial leaves
          *        the cell a certificate; any other result removes it.
          *
@@ -588,6 +602,8 @@ public:
             for (int root = 0; root < 2; ++root) {
                 const int phaseIdx = roots[root];
                 param_cache.updatePhase(feed_state, phaseIdx);
+                volumes_[root] = getValue(param_cache.molarVolume(phaseIdx));
+                evaluatedRoots_ = root + 1;
                 if (root == 1) {
                     oneRoot_ = getValue(param_cache.molarVolume(gasPhaseIdx))
                         == getValue(param_cache.molarVolume(oilPhaseIdx));
@@ -1011,6 +1027,9 @@ public:
         Scalar pressure_ = 0;
         Scalar temperature_ = 0;
         Scalar largestB_ = 0;
+        //! the feed's molar volumes on the oil and the gas root (feedPlane_())
+        int evaluatedRoots_ = 0;
+        std::array<Scalar, 2> volumes_{};
         Plane plane_{};
         Vector B_{};
     };
