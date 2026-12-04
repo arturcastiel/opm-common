@@ -156,6 +156,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <vector>
 
 namespace Opm {
@@ -404,6 +405,7 @@ class PTFlashCertifiedSkip
     using Plane = std::array<std::array<Scalar, numComponents>, 2>;
     using Vector = std::array<Scalar, numComponents>;
     using Matrix = Dune::FieldMatrix<Scalar, numComponents, numComponents>;
+    using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
 
 public:
     //! How far the bound must stay above zero: the stored distance comes from a
@@ -512,6 +514,16 @@ public:
         }
 
         /*!
+         * \brief The parameter cache that the check, or record(), updated for
+         *        the feed on the oil and then on the gas root at the phase
+         *        pressures; nullptr where it did not evaluate both roots.
+         */
+        const ParamCache* feedCache() const
+        {
+            return evaluatedRoots_ == 2 ? &*feedCache_ : nullptr;
+        }
+
+        /*!
          * \brief After a test: a stable result with a non-trivial trial leaves
          *        the cell a certificate; any other result removes it.
          *
@@ -588,7 +600,6 @@ public:
                         const unsigned eosRegionIdx)
         {
             using CubicEOS = Opm::CubicEOS<Scalar, FluidSystem>;
-            using ParamCache = typename FluidSystem::template ParameterCache<Scalar>;
             FlashFluidState feed_state = fluid_state;
             for (int compIdx = 0; compIdx < numComponents; ++compIdx) {
                 if (!(getValue(z[compIdx]) > 0)) {
@@ -597,7 +608,7 @@ public:
                 feed_state.setMoleFraction(oilPhaseIdx, compIdx, z[compIdx]);
                 feed_state.setMoleFraction(gasPhaseIdx, compIdx, z[compIdx]);
             }
-            ParamCache param_cache(eosRegionIdx);
+            ParamCache& param_cache = feedCache_.emplace(eosRegionIdx);
             const int roots[2] = {oilPhaseIdx, gasPhaseIdx};
             for (int root = 0; root < 2; ++root) {
                 const int phaseIdx = roots[root];
@@ -1030,6 +1041,8 @@ public:
         //! the feed's molar volumes on the oil and the gas root (feedPlane_())
         int evaluatedRoots_ = 0;
         std::array<Scalar, 2> volumes_{};
+        //! the cache of those evaluations (feedPlane_())
+        std::optional<ParamCache> feedCache_;
         Plane plane_{};
         Vector B_{};
     };

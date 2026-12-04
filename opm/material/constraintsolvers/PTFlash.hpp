@@ -326,6 +326,8 @@ public:
      *        derivative pass updated for the oil and then the gas phase, if
      *        that was at exactly the given state; else nullptr.
      *
+     * A single phase whose feed the certificate check evaluated on both roots
+     * leaves that check's cache instead, at the feed under both phase labels.
      * The state is compared bit for bit: the EOS region, the temperature and
      * both phases' pressures and mole fractions. A caller that would update a
      * new cache at that state for both phases, in that order, gets the same
@@ -357,7 +359,8 @@ public:
     }
 
 protected:
-    //! The cache of the last two-phase derivative pass and its state.
+    //! The cache of the last two-phase derivative pass, or of the certificate
+    //! check of a single phase, and its state.
     struct KeptTwoPhaseCache
     {
         std::optional<ScalarParameterCache> cache;
@@ -627,6 +630,14 @@ protected:
                                     verbosity, &stage_cache,
                                     feed_on_roots, &trials, &test_stopped_early, &feed_volumes);
                 certificate.record(is_single_phase, trials, fluid_state, z_scalar, eosRegionIdx);
+            }
+            // The phase properties of a single phase evaluate the feed on the oil
+            // and the gas root at the phase pressures, as the check did: they
+            // take its cache.
+            if (is_single_phase) {
+                if (const auto* feed_cache = certificate.feedCache()) {
+                    keepTwoPhaseCache_(fluid_state, eosRegionIdx, *feed_cache);
+                }
             }
         }
         if (verbosity >= 1) {
