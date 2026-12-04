@@ -31,6 +31,9 @@
  *          compositions) is that of the flash without the skip.
  *        - In check mode the test runs at every step and contradicts no
  *          certificate.
+ *        - A single phase whose feed the check evaluated leaves the check's
+ *          parameter cache to its phase properties, which give from it the
+ *          bits of a new cache.
  */
 #include "config.h"
 
@@ -44,6 +47,8 @@
 #include <opm/material/fluidsystems/GenericOilGasWaterFluidSystem.hpp>
 
 #include <array>
+#include <cmath>
+#include <cstring>
 #include <functional>
 
 namespace {
@@ -255,6 +260,61 @@ BOOST_AUTO_TEST_CASE(CertifiedDewWalk)
     BOOST_TEST_MESSAGE("dew walk: " << w.steps << " steps, " << w.skipped << " skipped, last "
                        << w.lastSkipped << ", first unstable " << w.firstUnstable);
     checkWalk(w);
+}
+
+// The phase properties of a single phase evaluate the feed on the oil and the
+// gas root at the phase pressures, as the certificate check did: after a
+// skipped test the flash keeps the check's cache, and the properties and their
+// slopes from it are those from a new cache, bit for bit.
+BOOST_AUTO_TEST_CASE(SkippedTestLeavesTheCheckCache)
+{
+    initFluid();
+    using ParamCache = FluidSystem::ParameterCache<Scalar>;
+    const auto sameBits = [](const auto& a, const auto& b) {
+        return std::memcmp(&a, &b, sizeof(a)) == 0;
+    };
+    Settings::set(Settings::Mode::Certified);
+    Certificate certificate;
+    long skipped = 0;
+    long compared = 0;
+    for (long step = 0; step < 400; ++step) {
+        const auto [p, z] = pressureWalk(step);
+        const long skipped_before = Counters::get().skipped;
+        Answer answer;
+        {
+            const Scope scope(certificate, 3);
+            answer = flash(p, z);
+        }
+        const ParamCache* kept = Flash::lastTwoPhaseCache(answer.state, 0);
+        if (Counters::get().skipped == skipped_before) {
+            continue;
+        }
+        ++skipped;
+        BOOST_REQUIRE(answer.single_phase);
+        BOOST_REQUIRE(kept != nullptr);
+        ParamCache fresh(0);
+        for (const unsigned phaseIdx : {static_cast<unsigned>(oilPhaseIdx),
+                                        static_cast<unsigned>(gasPhaseIdx)}) {
+            fresh.updatePhase(answer.state, phaseIdx);
+            FluidSystem::PhasePropertyValues kept_values, fresh_values;
+            FluidSystem::PhasePropertySlopes kept_slopes, fresh_slopes;
+            BOOST_REQUIRE(FluidSystem::phasePropertyDerivatives(answer.state, *kept, phaseIdx,
+                                                                kept_values, kept_slopes));
+            BOOST_REQUIRE(FluidSystem::phasePropertyDerivatives(answer.state, fresh, phaseIdx,
+                                                                fresh_values, fresh_slopes));
+            BOOST_CHECK(sameBits(kept_values, fresh_values));
+            BOOST_CHECK(sameBits(kept_slopes, fresh_slopes));
+            BOOST_CHECK(sameBits(kept->molarVolume(phaseIdx), fresh.molarVolume(phaseIdx)));
+            ++compared;
+        }
+        // one bit away from the feed, the state has no kept cache
+        State moved = answer.state;
+        moved.setPressure(oilPhaseIdx, std::nextafter(p, 2 * p));
+        BOOST_CHECK(Flash::lastTwoPhaseCache(moved, 0) == nullptr);
+    }
+    Settings::set(Settings::Mode::Off);
+    BOOST_TEST_MESSAGE("skipped tests " << skipped << ", phases compared " << compared);
+    BOOST_CHECK(skipped > 0);
 }
 
 BOOST_AUTO_TEST_CASE(CheckModeFindsNoFalseCertificate)
